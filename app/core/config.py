@@ -23,8 +23,9 @@ DEFAULT_LLM_MODEL = "deepseek-flash"
 DEFAULT_LLM_TIMEOUT_SECONDS = 60  # 限制单次请求等待时间，避免一直占用请求线程
 DEFAULT_LLM_MAX_RETRIES = 0  # 初次接入默认不重试，避免失败后重复发起付费请求
 DEFAULT_LLM_MAX_OUTPUT_TOKENS = 2048  # 首版回答长度上限，不是模型的上下文容量
-DEFAULT_KNOWLEDGE_ASR_MODEL = "small"
-DEFAULT_KNOWLEDGE_ASR_CACHE_DIR = ".cache/faster-whisper"
+DEFAULT_KNOWLEDGE_OCR_LANGUAGES = "chi_sim+eng"  # 默认识别简体中文和英文
+DEFAULT_KNOWLEDGE_ASR_MODEL = "small"  # CPU 转写使用的本地模型别名
+DEFAULT_KNOWLEDGE_ASR_CACHE_DIR = ".cache/faster-whisper"  # 相对项目根的模型快照缓存
 
 
 class Settings(BaseSettings):
@@ -108,6 +109,10 @@ class Settings(BaseSettings):
     qdrant_api_key: SecretStr = SecretStr("")
     qdrant_collection: str = "fengxuan_chunks"
     qdrant_timeout_seconds: float = Field(default=3, gt=0)
+    knowledge_ffmpeg_dir: str | None = None  # 同时包含 ffmpeg 和 ffprobe，空值则自动查找
+    knowledge_tesseract_path: str | None = None  # Tesseract 可执行文件，空值则自动查找
+    knowledge_ocr_languages: str = Field(default=DEFAULT_KNOWLEDGE_OCR_LANGUAGES, min_length=1)
+    knowledge_asr_model_dir: str | None = None  # 可直接指向已解包的本地权重目录
     knowledge_asr_model: str = Field(default=DEFAULT_KNOWLEDGE_ASR_MODEL, min_length=1)
     knowledge_asr_cache_dir: str = Field(default=DEFAULT_KNOWLEDGE_ASR_CACHE_DIR, min_length=1)
     embedding_model: str = "BAAI/bge-small-zh-v1.5"

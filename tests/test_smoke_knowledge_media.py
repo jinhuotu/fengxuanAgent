@@ -6,9 +6,10 @@ from subprocess import DEVNULL, run
 
 import pytest
 from PIL import Image, ImageDraw, ImageFont
-from pytesseract import get_languages
 
+from app.core.config import get_settings
 from app.core.knowledge import DocumentStatus, FileKind
+from app.core.media_tools import FFMPEG, TESSERACT, inspect_ocr, resolve_media_tool
 from tests.test_knowledge import DOCUMENT_URL, document_bases, knowledge_client, knowledge_sessions, owner_headers
 from tests.test_knowledge_file_upload import FILE_URL
 from tests.test_knowledge_media_upload import upload_temp_dir
@@ -41,7 +42,11 @@ def render_ocr_fixture() -> bytes:
 # 入参：隔离的应用客户端、本人库与鉴权头
 # 返回：无；语言包、识别结果或偏移不正确时断言失败
 def test_tesseract_reads_uploaded_image(knowledge_client, owner_headers, document_bases) -> None:
-    assert {"chi_sim", "eng"} <= set(get_languages())
+    settings = get_settings()
+    tesseract_path = resolve_media_tool(TESSERACT, settings)
+    ocr = inspect_ocr(tesseract_path, settings.knowledge_ocr_languages)
+    assert {"chi_sim", "eng"} <= set(ocr.available_languages)
+    assert knowledge_client.get("/health/media").status_code == 200
     response = knowledge_client.post(FILE_URL, files={"file": ("smoke.png", render_ocr_fixture())}, headers=owner_headers)
     assert response.status_code == 200, response.json()
     document = response.json()["data"]
@@ -59,8 +64,10 @@ def smoke_video_path(suffix: str, tmp_path: Path) -> Path:
     if suffix == ".mp4":
         return VIDEO_FIXTURE
     path = tmp_path / "knowledge_speech.webm"
+    ffmpeg_path = resolve_media_tool(FFMPEG, get_settings())
+    assert ffmpeg_path is not None, "FFmpeg 未就绪，请运行媒体准备脚本"
     command = [
-        "ffmpeg", "-v", "error", "-nostdin", "-i", str(VIDEO_FIXTURE),
+        str(ffmpeg_path), "-v", "error", "-nostdin", "-i", str(VIDEO_FIXTURE),
         "-c:v", "libvpx-vp9", "-c:a", "libopus", str(path),
     ]
     run(command, stdin=DEVNULL, check=True, timeout=SMOKE_VIDEO_TIMEOUT_SECONDS)

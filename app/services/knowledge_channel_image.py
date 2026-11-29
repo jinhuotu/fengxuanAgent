@@ -1,24 +1,28 @@
 """用本地 OCR 读取图片文字，并以原有段落组织切片。"""
 from io import BytesIO
 import re
+from subprocess import CalledProcessError, TimeoutExpired, run
 
 from PIL import Image
-from pytesseract import TesseractError, TesseractNotFoundError, image_to_string
 
-from app.core.errors import KnowledgeUploadContentError, KnowledgeUploadParseError
+from app.core.config import get_settings
+from app.core.errors import KnowledgeMediaUnavailableError, KnowledgeUploadContentError, KnowledgeUploadParseError
 from app.core.knowledge import DOCUMENT_FILE_PARSE_TIMEOUT_SECONDS
+from app.core.media_tools import TESSDATA_OPTION, TESSERACT, inspect_ocr, log_missing_tool, resolve_media_tool
 from app.rag.chunking import ChunkDraft
 from app.services.knowledge_channel_common import make_draft
 
 __all__ = ["parse_image", "recognize_text"]
 
-OCR_LANGUAGES = "chi_sim+eng"
 IMAGE_HEADING = "第{}段"
 BLANK_LINE = re.compile(r"\n[^\S\n]*\n")
 IMAGE_INVALID_MESSAGE = "图片无法解码，请检查文件是否损坏"
-OCR_ENGINE_MISSING_MESSAGE = "服务器未安装 OCR 引擎，请联系管理员"
-OCR_FAILED_MESSAGE = "图片 OCR 失败，请检查图片或联系管理员确认语言包"
+OCR_ENGINE_MISSING_MESSAGE = "服务器 OCR 引擎或语言包未就绪，请运行媒体准备脚本并查看探测日志"
+OCR_FAILED_MESSAGE = "图片 OCR 失败，请检查图片是否清晰、完整"
 OCR_EMPTY_MESSAGE = "图片未识别到文字，请换更清晰的图片"
+OCR_INPUT = "stdin"
+OCR_OUTPUT = "stdout"
+OCR_LANGUAGE_OPTION = "-l"
 
 
 # 做什么：通过 Pillow 完整解码图片，确认正文像素可读
@@ -35,14 +39,25 @@ def validate_image(image_bytes: bytes) -> None:
 # 入参：已经验证能解码的图片字节
 # 返回：OCR 文字；程序缺失或识别失败时抛解析错误
 def recognize_text(image_bytes: bytes) -> str:
+    settings = get_settings()
+    path = resolve_media_tool(TESSERACT, settings)
+    ocr = inspect_ocr(path, settings.knowledge_ocr_languages)
+    if ocr.path is None or ocr.language is None:
+        log_missing_tool(TESSERACT, settings)
+        raise KnowledgeMediaUnavailableError(OCR_ENGINE_MISSING_MESSAGE)
     # 新手注意：OCR 像把照片上的字抄进笔记本，原有行与空行用于保留段落。
+    command = [str(ocr.path), OCR_INPUT, OCR_OUTPUT, OCR_LANGUAGE_OPTION, ocr.language]
+    if ocr.tessdata:
+        command.extend([TESSDATA_OPTION, str(ocr.tessdata)])
     try:
-        with Image.open(BytesIO(image_bytes)) as image:
-            return image_to_string(image, lang=OCR_LANGUAGES, timeout=DOCUMENT_FILE_PARSE_TIMEOUT_SECONDS)
-    except TesseractNotFoundError as error:
-        raise KnowledgeUploadParseError(OCR_ENGINE_MISSING_MESSAGE) from error
-    except (TesseractError, RuntimeError, OSError) as error:
+        result = run(command, input=image_bytes, capture_output=True, check=True,
+                     timeout=DOCUMENT_FILE_PARSE_TIMEOUT_SECONDS)
+    except OSError as error:
+        log_missing_tool(TESSERACT, settings)
+        raise KnowledgeMediaUnavailableError(OCR_ENGINE_MISSING_MESSAGE) from error
+    except (CalledProcessError, TimeoutExpired) as error:
         raise KnowledgeUploadParseError(OCR_FAILED_MESSAGE) from error
+    return result.stdout.decode("utf-8")
 
 
 # 做什么：把 OCR 文字按空行划分段落，再沿用通用切块规则

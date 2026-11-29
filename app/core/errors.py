@@ -36,6 +36,7 @@ CODE_KNOWLEDGE_UPLOAD_SIZE = 4006
 CODE_KNOWLEDGE_UPLOAD_PARSE = 4007
 CODE_KNOWLEDGE_UPLOAD_CONTENT = 4008
 CODE_KNOWLEDGE_UPLOAD_TIMEOUT = 4009
+CODE_KNOWLEDGE_MEDIA_UNAVAILABLE = 4010
 CODE_PLAN_GOAL_NOT_FOUND = 6001
 CODE_PLAN_KEY_RESULT_NOT_FOUND = 6002
 CODE_PLAN_PROJECT_NOT_FOUND = 6003
@@ -242,6 +243,15 @@ class KnowledgeUploadTimeoutError(BusinessError):
     code = CODE_KNOWLEDGE_UPLOAD_TIMEOUT
     http_status = 408
     message = "文件解析超时，请拆分后重试"
+
+
+# 做什么：报告服务端的媒体工具、语言或模型无法使用
+# 入参：可选的故障引擎和部署提示
+# 返回：由全局处理器转为 503/4010
+class KnowledgeMediaUnavailableError(KnowledgeUploadParseError):
+    code = CODE_KNOWLEDGE_MEDIA_UNAVAILABLE
+    http_status = 503
+    message = "服务器媒体引擎未就绪，请先运行媒体准备脚本"
 
 
 # 做什么：统一处理不存在、已删除或不属于当前用户的目标

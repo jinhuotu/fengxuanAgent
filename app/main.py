@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 from time import perf_counter
 from uuid import uuid4
 
+from anyio import to_thread
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
@@ -18,6 +19,7 @@ from sqlalchemy import text
 from app.api.v1.auth import router as auth_router
 from app.api.v1.users import router as users_router
 from app.api.v1.chat import router as chat_router
+from app.api.v1.health import router as health_router
 from app.api.v1.knowledge import chunk_router as knowledge_chunk_router
 from app.api.v1.knowledge import router as knowledge_router
 from app.api.v1.plan import router as plan_router
@@ -28,6 +30,7 @@ from app.db.session import SessionLocal
 from app.db import session as database_session
 from app.services.chat_recovery import recovery_lifespan
 from app.services.chat_prewarm import prewarm_lifespan
+from app.services.media_health import inspect_media_health
 from app.utils.response import success
 
 settings = get_settings()
@@ -43,6 +46,7 @@ logger = get_logger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     logger.info("服务启动 | 环境=%s", settings.app_env)
+    app.state.media_health = await to_thread.run_sync(inspect_media_health, settings)
     async with recovery_lifespan(database_session.SessionLocal), prewarm_lifespan() as prewarm_queue:
         app.state.chat_prewarm_queue = prewarm_queue
         try:
@@ -99,6 +103,7 @@ app.include_router(auth_router)
 # 用户管理路由：目前只有"管理员建用户"一个接口
 app.include_router(users_router)
 app.include_router(chat_router)
+app.include_router(health_router)
 app.include_router(knowledge_router)
 # 对话引用只带切片编号，独立路由可直接查原文。
 app.include_router(knowledge_chunk_router)

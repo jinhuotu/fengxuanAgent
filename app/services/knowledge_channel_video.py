@@ -15,8 +15,12 @@ import numpy
 from numpy.typing import NDArray
 
 from app.core.config import get_settings
-from app.core.errors import KnowledgeUploadContentError, KnowledgeUploadParseError
+from app.core.errors import KnowledgeMediaUnavailableError, KnowledgeUploadContentError, KnowledgeUploadParseError
 from app.core.knowledge import DOCUMENT_CONTENT_LENGTH
+from app.core.logging import get_logger
+from app.core.media_tools import (
+    FFMPEG, FFPROBE, asr_model_ready, find_asr_model, log_missing_tool, project_path, resolve_media_tool,
+)
 from app.rag.chunking import ChunkDraft
 from app.services.knowledge_channel_common import DRAFT_JOINER, make_draft
 
@@ -36,8 +40,6 @@ AUDIO_PCM_TYPE = "<i2"
 AUDIO_PCM_SCALE = 32768
 AUDIO_WINDOW_SECONDS = 300
 FIRST_AUDIO_STREAM = "0:a:0"
-FFPROBE = "ffprobe"
-FFMPEG = "ffmpeg"
 MEDIA_INPUT_OPTIONS = ("-v", "error", "-protocol_whitelist", "file")
 MEDIA_METADATA_FIELDS = "format=duration:stream=codec_type"
 VIDEO_HEADING = "第{}段（{}–{}）"
@@ -45,18 +47,30 @@ SECONDS_PER_MINUTE = 60
 ASR_DEVICE = "cpu"
 ASR_COMPUTE_TYPE = "int8"
 ASR_WORKERS = 1
-ASR_TOKENIZER_FILENAME = "tokenizer.json"
 VIDEO_PROBE_FAILED_MESSAGE = "视频无法读取，请检查文件格式和完整性"
 VIDEO_NO_AUDIO_MESSAGE = "视频没有音轨，无法转写"
 VIDEO_EXTRACT_FAILED_MESSAGE = "视频音轨提取失败，请检查文件是否损坏"
-VIDEO_MODEL_UNAVAILABLE_MESSAGE = "服务器语音转写模型未就绪，请联系管理员"
-VIDEO_TRANSCRIBE_FAILED_MESSAGE = "视频语音转写失败，请检查音轨或联系管理员"
+VIDEO_MODEL_UNAVAILABLE_MESSAGE = "服务器语音转写模型未就绪，请运行媒体准备脚本并查看探测日志"
+VIDEO_TRANSCRIBE_FAILED_MESSAGE = "视频语音转写失败，请检查音轨是否完整"
 VIDEO_EMPTY_MESSAGE = "视频未转写到文字，请检查音轨中的语音"
 VIDEO_CONTENT_LIMIT_MESSAGE = f"视频转写正文不能超过 {DOCUMENT_CONTENT_LENGTH} 字，请拆分后上传"
-MEDIA_TOOL_MISSING_MESSAGE = "服务器未安装 {}，请联系管理员"
+MEDIA_TOOL_MISSING_MESSAGE = "服务器的 {} 未就绪，请运行媒体准备脚本并查看探测日志"
+logger = get_logger(__name__)
 
 # 新手注意：限流器像单人工作台，每个服务进程共用一份模型，避免同时加载多份权重。
 asr_limiter = CapacityLimiter(ASR_WORKERS)
+
+
+# 做什么：取得视频处理必须使用的绝对工具路径
+# 入参：工具名称
+# 返回：绝对路径字符串；缺失时记录候选位置并抛 503
+def require_video_tool(name: str) -> str:
+    settings = get_settings()
+    path = resolve_media_tool(name, settings)
+    if path is None:
+        log_missing_tool(name, settings)
+        raise KnowledgeMediaUnavailableError(MEDIA_TOOL_MISSING_MESSAGE.format(name))
+    return str(path)
 
 
 # 做什么：执行媒体工具并等待子进程退出，取消时由 AnyIO 终止子进程
@@ -65,9 +79,11 @@ asr_limiter = CapacityLimiter(ASR_WORKERS)
 async def run_media_command(command: list[str], failure_message: str) -> bytes:
     try:
         result = await run_process(command, stdin=DEVNULL, stderr=DEVNULL)
-    except FileNotFoundError as error:
-        raise KnowledgeUploadParseError(MEDIA_TOOL_MISSING_MESSAGE.format(command[0])) from error
-    except (CalledProcessError, OSError) as error:
+    except OSError as error:
+        tool = Path(command[0])
+        logger.warning("媒体工具启动失败 | tool=%s | path=%s | error_type=%s", tool.stem, tool, type(error).__name__)
+        raise KnowledgeMediaUnavailableError(MEDIA_TOOL_MISSING_MESSAGE.format(tool.stem)) from error
+    except CalledProcessError as error:
         raise KnowledgeUploadParseError(failure_message) from error
     return result.stdout
 
@@ -77,7 +93,7 @@ async def run_media_command(command: list[str], failure_message: str) -> bytes:
 # 返回：可选时长，部分 WebM 省略时长；无音轨或容器损坏时抛业务错误
 async def probe_video(path: str, demuxer: str) -> float | None:
     command = [
-        FFPROBE, *MEDIA_INPUT_OPTIONS, "-f", demuxer,
+        require_video_tool(FFPROBE), *MEDIA_INPUT_OPTIONS, "-f", demuxer,
         "-show_entries", MEDIA_METADATA_FIELDS, "-of", "json", path,
     ]
     output = await run_media_command(command, VIDEO_PROBE_FAILED_MESSAGE)
@@ -100,7 +116,7 @@ async def probe_video(path: str, demuxer: str) -> float | None:
 # 返回：无；工具不可用或音轨损坏时抛解析错误
 async def extract_video_audio(path: str, demuxer: str, audio_path: str) -> None:
     command = [
-        FFMPEG, *MEDIA_INPUT_OPTIONS, "-nostdin", "-y", "-f", demuxer, "-i", path,
+        require_video_tool(FFMPEG), *MEDIA_INPUT_OPTIONS, "-nostdin", "-y", "-f", demuxer, "-i", path,
         "-map", FIRST_AUDIO_STREAM, "-vn", "-c:a", AUDIO_PCM_CODEC,
         "-ac", str(AUDIO_CHANNEL_COUNT), "-ar", str(AUDIO_SAMPLE_RATE), audio_path,
     ]
@@ -114,19 +130,16 @@ async def extract_video_audio(path: str, demuxer: str, audio_path: str) -> None:
 def load_video_model(model_name: str, cache_dir: str) -> "WhisperModel":
     try:
         from faster_whisper import WhisperModel
-        from faster_whisper.utils import download_model
 
-        model_path = Path(model_name)
-        if not model_path.is_dir():
-            model_path = Path(download_model(model_name, cache_dir=cache_dir, local_files_only=True))
+        model_path = find_asr_model(model_name, Path(cache_dir))
         # 缺少 tokenizer 时模型库会退回联网加载，上传路径只使用准备齐全的本机权重。
-        if not (model_path / ASR_TOKENIZER_FILENAME).is_file():
-            raise KnowledgeUploadParseError(VIDEO_MODEL_UNAVAILABLE_MESSAGE)
+        if not asr_model_ready(model_path):
+            raise KnowledgeMediaUnavailableError(VIDEO_MODEL_UNAVAILABLE_MESSAGE)
         return WhisperModel(
             str(model_path), device=ASR_DEVICE, compute_type=ASR_COMPUTE_TYPE, local_files_only=True,
         )
     except (ImportError, OSError, RuntimeError, TypeError, ValueError) as error:
-        raise KnowledgeUploadParseError(VIDEO_MODEL_UNAVAILABLE_MESSAGE) from error
+        raise KnowledgeMediaUnavailableError(VIDEO_MODEL_UNAVAILABLE_MESSAGE) from error
 
 
 # 做什么：把字幕的秒数显示成可定位的时间点
@@ -215,13 +228,17 @@ async def parse_video(path: str, suffix: str) -> list[ChunkDraft]:
     demuxer = VIDEO_DEMUXERS[suffix]
     duration = await probe_video(path, demuxer)
     settings = get_settings()
+    model_name = settings.knowledge_asr_model
+    if settings.knowledge_asr_model_dir:
+        model_name = str(project_path(settings.knowledge_asr_model_dir))
+    cache_dir = str(project_path(settings.knowledge_asr_cache_dir))
     # 新手注意：把解码交给子进程，超时像关掉播放器，等它退出再删除打开过的文件。
     with NamedTemporaryFile(prefix=AUDIO_TEMP_PREFIX, suffix=AUDIO_SUFFIX, delete=False) as audio_file:
         audio_path = audio_file.name
     try:
         await extract_video_audio(path, demuxer, audio_path)
         return await to_process.run_sync(
-            transcribe_audio, audio_path, duration, settings.knowledge_asr_model, settings.knowledge_asr_cache_dir,
+            transcribe_audio, audio_path, duration, model_name, cache_dir,
             cancellable=True, limiter=asr_limiter,
         )
     finally:

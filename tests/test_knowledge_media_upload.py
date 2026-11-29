@@ -8,11 +8,13 @@ import wave
 
 import pytest
 from anyio import run, sleep_forever
+from fastapi.testclient import TestClient
 from PIL import Image
-from pytesseract import TesseractNotFoundError
 
 from app.core.errors import KnowledgeUploadInvalidError, KnowledgeUploadParseError, KnowledgeUploadSizeError
 from app.core.knowledge import DOCUMENT_CONTENT_LENGTH, DocumentStatus, FileKind
+from app.core import media_tools
+from app.main import app
 from app.models.knowledge import KnowledgeDocument
 from app.services import knowledge_channel_image, knowledge_channel_video, knowledge_upload
 from tests.test_knowledge import DOCUMENT_URL, document_bases, knowledge_client, knowledge_sessions, owner_headers
@@ -25,6 +27,29 @@ VIDEO_START = b"--" + BOUNDARY + b'\r\nContent-Disposition: form-data; name="fil
 VIDEO_END = b"\r\n--" + BOUNDARY + b"--\r\n"
 SUBTITLES = [(2.0, 7.8, "第一句话"), (61.0, 66.0, "第二句话")]
 PCM_FRAMES = b"\x00\x00\x00\x40\x00\xc0"
+
+
+# 做什么：健康检查报告媒体依赖缺失，不影响应用启动
+# 入参：隔离客户端以及指向空目录的应用配置
+# 返回：无；服务启动失败、健康路由缺失或降级状态不符时断言失败
+def test_media_health_degrades_when_tools_are_missing(monkeypatch) -> None:
+    monkeypatch.setattr(media_tools, "resolve_media_tool", lambda _name, _settings: None)
+    monkeypatch.setattr(media_tools, "find_asr_model", lambda _name, _cache, _directory: None)
+    with TestClient(app) as client:
+        response = client.get("/health/media")
+    assert response.status_code == 503
+    body = response.json()
+    assert body["code"] == 4010
+    assert body["data"]["status"] == "degraded"
+    assert all(not tool["ready"] for tool in body["data"]["tools"].values())
+
+
+# 做什么：隔离视频通道的二进制路径，转换过程仍由各用例单独模拟
+# 入参：测试专用临时目录与 monkeypatch
+# 返回：无；仅允许构造绝对命令，不运行本机工具
+@pytest.fixture(autouse=True)
+def fake_video_tool_paths(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(knowledge_channel_video, "resolve_media_tool", lambda name, _settings: tmp_path / name)
 
 
 # 做什么：现场生成能通过 Pillow 校验的图片
@@ -79,13 +104,13 @@ def test_image_upload_saves_paragraphs(
 # 做什么：确认图片损坏、空 OCR 和未安装引擎都返回明确失败
 # 入参：隔离上传夹具和待测试的图片错误
 # 返回：无；错误被吃掉、文案改变或留下文档时断言失败
-@pytest.mark.parametrize(("failure", "code", "message"), [
-    ("broken", 4007, "图片无法解码，请检查文件是否损坏"),
-    ("empty", 4008, "图片未识别到文字，请换更清晰的图片"),
-    ("missing", 4007, "服务器未安装 OCR 引擎，请联系管理员"),
+@pytest.mark.parametrize(("failure", "status", "code", "message"), [
+    ("broken", 422, 4007, "图片无法解码，请检查文件是否损坏"),
+    ("empty", 422, 4008, "图片未识别到文字，请换更清晰的图片"),
+    ("missing", 503, 4010, "服务器 OCR 引擎或语言包未就绪，请运行媒体准备脚本并查看探测日志"),
 ])
 def test_image_errors_leave_no_document(
-    knowledge_client, knowledge_sessions, owner_headers, document_bases, monkeypatch, failure, code, message,
+    knowledge_client, knowledge_sessions, owner_headers, document_bases, monkeypatch, failure, status, code, message,
 ) -> None:
     payload = image_bytes("PNG")
     if failure == "broken":
@@ -93,17 +118,21 @@ def test_image_errors_leave_no_document(
     if failure == "empty":
         monkeypatch.setattr(knowledge_channel_image, "recognize_text", lambda _image: " \r\n\x0c")
     if failure == "missing":
-        monkeypatch.setattr(knowledge_channel_image, "image_to_string", missing_tesseract)
+        ocr = media_tools.OcrTool(Path(__file__), None, ("eng",), "eng")
+        monkeypatch.setattr(knowledge_channel_image, "inspect_ocr", lambda _path, _requested: ocr)
+        monkeypatch.setattr(knowledge_channel_image, "run", missing_tesseract)
     response = knowledge_client.post(FILE_URL, files={"file": ("图片.png", payload)}, headers=owner_headers)
-    assert (response.status_code, response.json()["code"], response.json()["message"]) == (422, code, message)
+    assert (response.status_code, response.json()["code"], response.json()["message"]) == (status, code, message)
     assert_no_documents(knowledge_sessions)
 
 
 # 做什么：模拟系统找不到 Tesseract
-# 入参：识别图片、语言组合与超时
-# 返回：抛与 pytesseract 一致的程序缺失错误
-def missing_tesseract(image, lang, timeout):
-    raise TesseractNotFoundError()
+# 入参：命令参数、识别图片、子进程控制选项
+# 返回：抛与 subprocess 一致的程序缺失错误
+def missing_tesseract(command, *, input, capture_output, check, timeout):
+    assert Path(command[0]).is_absolute() and capture_output and check and timeout > 0
+    assert input.startswith(b"\x89PNG")
+    raise FileNotFoundError()
 
 
 class FakeSpeechModel:
@@ -120,11 +149,13 @@ class FakeSpeechModel:
 # 入参：应用构造的媒体命令及错误文案
 # 返回：模拟的探测输出，或在要求的路径写入一份可验证的 WAV 占位文件
 async def fake_media_command(command: list[str], failure_message: str) -> bytes:
-    if command[0] == "ffprobe":
+    executable = Path(command[0])
+    assert executable.is_absolute()
+    if executable.stem == "ffprobe":
         assert Path(command[-1]).read_bytes() == VIDEO_BYTES
         metadata = {"format": {"duration": "90.0"}, "streams": [{"codec_type": "video"}, {"codec_type": "audio"}]}
         return json.dumps(metadata).encode()
-    assert command[0] == "ffmpeg"
+    assert executable.stem == "ffmpeg"
     assert command[-5:] == ["-ac", "1", "-ar", "16000", command[-1]]
     with wave.open(command[-1], "wb") as audio:
         audio.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
@@ -255,7 +286,7 @@ def test_subtitle_offsets_cross_pcm_windows(tmp_path, monkeypatch) -> None:
 # 入参：不含 tokenizer.json 的隔离目录
 # 返回：无；模型继续联网、加载或提示不清时断言失败
 def test_video_model_needs_local_tokenizer(tmp_path) -> None:
-    with pytest.raises(KnowledgeUploadParseError, match="服务器语音转写模型未就绪，请联系管理员"):
+    with pytest.raises(KnowledgeUploadParseError, match="服务器语音转写模型未就绪，请运行媒体准备脚本并查看探测日志"):
         knowledge_channel_video.load_video_model(str(tmp_path), str(tmp_path))
 
 
@@ -295,7 +326,7 @@ def test_video_without_audio_is_rejected(
     # 入参：当前媒体命令和它的失败文案
     # 返回：工具输出；调用其他工具时让测试失败
     async def video_only(command, failure_message):
-        assert command[0] == "ffprobe"
+        assert Path(command[0]).is_absolute() and Path(command[0]).stem == "ffprobe"
         return b'{"streams":[{"codec_type":"video"}]}'
 
     monkeypatch.setattr(knowledge_channel_video, "run_media_command", video_only)

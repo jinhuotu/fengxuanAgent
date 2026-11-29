@@ -211,17 +211,17 @@ docker compose --profile verify stop mysql-verify
 
 ### 知识库 OCR 和视频冒烟
 
-让后端进程的 PATH 能找到 `tesseract`、`ffmpeg` 和 `ffprobe`。Tesseract 需要 `chi_sim` 与 `eng` 语言包。Windows 可从 [Tesseract 发布页](https://github.com/tesseract-ocr/tesseract/releases) 和 [FFmpeg 下载页](https://ffmpeg.org/download.html) 准备系统工具。
-
-转写默认用 CPU 加载本机缓存的 `small` 模型。部署前准备权重。服务可通过环境变量 `KNOWLEDGE_ASR_MODEL` 指定模型名或已解包路径，通过 `KNOWLEDGE_ASR_CACHE_DIR` 指定缓存目录。
+新 Windows 机器先运行准备脚本，再在全新的 PowerShell 中验证。脚本复用已有工具，缺失时从 Gyan、Tesseract 和 Hugging Face 准备本地依赖。项目缓存中的工具可以直接使用，无需为媒体工具改 PATH。
 
 ```powershell
-# 首次准备模型会下载权重，缓存到项目的忽略目录
-uv run --no-sync --no-env-file python -c "from faster_whisper.utils import download_model; download_model('small', cache_dir='.cache/faster-whisper')"
+# 幂等准备二进制、语言包和模型，结束后自动跑三项真实冒烟
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/prepare_media_tools.ps1
 
 # 验证真实 OCR、MP4 和 WebM，使用隔离 SQLite
 uv run --no-sync --no-env-file python -m pytest tests/test_smoke_knowledge_media.py -m smoke -q
 ```
+
+部署可通过 `KNOWLEDGE_FFMPEG_DIR` 指定 `ffmpeg` 与 `ffprobe` 所在目录，通过 `KNOWLEDGE_TESSERACT_PATH` 指定可执行文件。`KNOWLEDGE_OCR_LANGUAGES` 默认 `chi_sim+eng`，中文包缺失且英文可用时降级至英文。`KNOWLEDGE_ASR_MODEL` 默认 `small`，`KNOWLEDGE_ASR_MODEL_DIR` 可指定已解包权重。`KNOWLEDGE_ASR_CACHE_DIR` 默认 `.cache/faster-whisper`，相对路径都按项目根目录解析。启动后访问 `/health/media` 查看本次检查的结果，工具、语言或模型缺失时返回 `503/4010`。补齐后重启服务，再核对状态。
 
 ## 二之六、提交前自动检查
 

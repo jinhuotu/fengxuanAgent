@@ -97,6 +97,15 @@ uv run python scripts/seed_rbac.py
 - 用途：两个开发期脚本共用的标准库 HTTP 模块，封装登录、认证和分页。
 - 执行方式：由两个脚本导入，作为同目录模块保留。
 
+### scripts/prepare_media_tools.ps1
+
+- 用途：准备 Windows 的 FFmpeg Essentials、Tesseract、简体中文与英文语言包，以及 faster-whisper 模型。结束后自动运行三项真实冒烟。
+- 参数：无。
+- 前置条件：Windows PowerShell、已存在的项目虚拟环境和 `uv`。本地缺失的工具或模型需要网络。
+- 可否重复执行：可以。复用探测到的工具、语言包和完整权重，重复执行仍会跑烟测。
+- 执行方式：`powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/prepare_media_tools.ps1`。
+- 注意：工具与模型放进项目 `.cache/`，可通过应用配置环境变量覆盖位置。脚本无需读取 `.env` 或改 PATH。
+
 ## 三、部署到新服务器的顺序
 
 1. 装依赖：`uv sync --frozen --no-dev`
