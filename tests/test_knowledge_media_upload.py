@@ -182,6 +182,17 @@ def upload_temp_dir(tmp_path, monkeypatch) -> Path:
     return directory
 
 
+# 做什么：分别定位音轨与原视频残留，先匹配更长的音轨前缀
+# 入参：本次请求的临时目录
+# 返回：无，未清理的文件会显示其类别和路径
+def assert_no_video_temporaries(directory: Path) -> None:
+    audio_prefix = knowledge_channel_video.AUDIO_TEMP_PREFIX
+    audio_files = list(directory.glob(f"{audio_prefix}*"))
+    video_paths = directory.glob(f"{knowledge_upload.VIDEO_TEMP_PREFIX}*")
+    video_files = [path for path in video_paths if not path.name.startswith(audio_prefix)]
+    assert not audio_files and not video_files, f"音轨残留={audio_files}，原视频残留={video_files}"
+
+
 # 做什么：对真实上传路由验证时间轴、拼接正文、偏移及原件信息
 # 入参：隔离 SQLite 路由、媒体工具和模型替身
 # 返回：无；时间轴、原文或文件清理不符合预期时断言失败
@@ -199,7 +210,7 @@ def test_video_upload_saves_timeline(
         knowledge_client, owner_headers, knowledge_sessions, document,
         "第一句话\n\n第二句话", ["第1段（00:02–00:07）", "第2段（01:01–01:06）"],
     )
-    assert list(upload_temp_dir.glob("fengxuan-video-*")) == []
+    assert_no_video_temporaries(upload_temp_dir)
 
 
 # 做什么：验证超限当场中止读取，并清理已写入的部分视频
@@ -217,7 +228,7 @@ def test_video_stream_stops_at_size_limit(monkeypatch, upload_temp_dir) -> None:
 
     with pytest.raises(KnowledgeUploadSizeError, match="视频文件不能超过 200 MB"):
         run(knowledge_upload.prepare_file_upload, CONTENT_TYPE, request_chunks(), 1, 1)
-    assert list(upload_temp_dir.glob("fengxuan-video-*")) == []
+    assert_no_video_temporaries(upload_temp_dir)
 
 
 # 做什么：覆盖拆成单字节的 multipart 边界和像边界的合法二进制正文
@@ -246,7 +257,7 @@ def test_split_multipart_preserves_video_bytes(monkeypatch, upload_temp_dir) -> 
     uploaded = run(knowledge_upload.prepare_file_upload, CONTENT_TYPE, request_chunks(), 1, 1)
     assert uploaded.file_size == len(payload)
     assert uploaded.parsed.text == "流式上传"
-    assert list(upload_temp_dir.glob("fengxuan-video-*")) == []
+    assert_no_video_temporaries(upload_temp_dir)
 
 
 # 做什么：确认 multipart 分隔线允许尾随空格且不能绕过单文件约束
@@ -262,7 +273,7 @@ def test_multipart_rejects_second_part_after_padded_boundary(upload_temp_dir) ->
 
     with pytest.raises(KnowledgeUploadInvalidError):
         run(knowledge_upload.prepare_file_upload, CONTENT_TYPE, request_chunks(), 1, 1)
-    assert list(upload_temp_dir.glob("fengxuan-video-*")) == []
+    assert_no_video_temporaries(upload_temp_dir)
 
 
 # 做什么：验证第二段 PCM 的字幕从视频开头计时
@@ -309,10 +320,11 @@ def test_video_failure_cleans_upload_and_wav(
 
     monkeypatch.setattr(knowledge_channel_video, "run_media_command", fake_media_command)
     monkeypatch.setattr(knowledge_channel_video.to_process, "run_sync", fail_transcription)
-    monkeypatch.setattr(knowledge_upload, "DOCUMENT_VIDEO_PARSE_TIMEOUT_SECONDS", 0.15)
+    settings = knowledge_channel_video.get_settings()
+    monkeypatch.setattr(settings, "document_video_parse_timeout_seconds", 0.15)
     response = knowledge_client.post(FILE_URL, files={"file": ("视频.mp4", VIDEO_BYTES)}, headers=owner_headers)
     assert (response.status_code, response.json()["code"]) == (status, code)
-    assert list(upload_temp_dir.glob("fengxuan-video-*")) == []
+    assert_no_video_temporaries(upload_temp_dir)
     assert_no_documents(knowledge_sessions)
 
 
@@ -333,7 +345,7 @@ def test_video_without_audio_is_rejected(
     response = knowledge_client.post(FILE_URL, files={"file": ("静音.mp4", VIDEO_BYTES)}, headers=owner_headers)
     assert (response.status_code, response.json()["code"]) == (422, 4008)
     assert response.json()["message"] == "视频没有音轨，无法转写"
-    assert list(upload_temp_dir.glob("fengxuan-video-*")) == []
+    assert_no_video_temporaries(upload_temp_dir)
     assert_no_documents(knowledge_sessions)
 
 

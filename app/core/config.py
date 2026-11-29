@@ -10,6 +10,11 @@ from typing import Literal
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.core.knowledge import (
+    DOCUMENT_IMAGE_OCR_TIMEOUT_SECONDS, DOCUMENT_VIDEO_PARSE_TIMEOUT_SECONDS,
+    DOCUMENT_VIDEO_QUEUE_TIMEOUT_SECONDS, DOCUMENT_VIDEO_RECEIVE_TIMEOUT_SECONDS,
+)
+
 # 默认值集中在这里。改默认值只改这一处，每一行都写清取值理由。
 DEFAULT_DB_HOST = "127.0.0.1"          # 本地开发库；服务器上的值由 .env 覆盖
 DEFAULT_DB_PORT = 3306                 # MySQL 默认端口
@@ -115,6 +120,10 @@ class Settings(BaseSettings):
     knowledge_asr_model_dir: str | None = None  # 可直接指向已解包的本地权重目录
     knowledge_asr_model: str = Field(default=DEFAULT_KNOWLEDGE_ASR_MODEL, min_length=1)
     knowledge_asr_cache_dir: str = Field(default=DEFAULT_KNOWLEDGE_ASR_CACHE_DIR, min_length=1)
+    document_video_receive_timeout_seconds: float = Field(default=DOCUMENT_VIDEO_RECEIVE_TIMEOUT_SECONDS, gt=0, allow_inf_nan=False)
+    document_video_queue_timeout_seconds: float = Field(default=DOCUMENT_VIDEO_QUEUE_TIMEOUT_SECONDS, gt=0, allow_inf_nan=False)
+    document_video_parse_timeout_seconds: float = Field(default=DOCUMENT_VIDEO_PARSE_TIMEOUT_SECONDS, gt=0, allow_inf_nan=False)
+    document_image_ocr_timeout_seconds: float = Field(default=DOCUMENT_IMAGE_OCR_TIMEOUT_SECONDS, gt=0, allow_inf_nan=False)
     embedding_model: str = "BAAI/bge-small-zh-v1.5"
     # bge-small-zh-v1.5 输出 512 维；换模型必须同步改这里并重建索引。
     embedding_dim: int = Field(default=512, ge=1)

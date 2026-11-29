@@ -1,21 +1,26 @@
 """把视频的第一条音轨转成带时间轴的知识库切片。"""
 from collections.abc import Generator, Iterable
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import lru_cache
 import json
+from os import getpid
 from pathlib import Path
 from subprocess import DEVNULL, CalledProcessError
 from tempfile import NamedTemporaryFile
+from time import perf_counter
 from typing import TYPE_CHECKING
 import wave
 
-from anyio import CapacityLimiter, run_process, to_process
+from anyio import CapacityLimiter, fail_after, run_process, to_process
 import numpy
 from numpy.typing import NDArray
 
-from app.core.config import get_settings
-from app.core.errors import KnowledgeMediaUnavailableError, KnowledgeUploadContentError, KnowledgeUploadParseError
+from app.core.config import Settings, get_settings
+from app.core.errors import (
+    KnowledgeMediaUnavailableError, KnowledgeUploadContentError, KnowledgeUploadParseError,
+    KnowledgeUploadTimeoutError, KnowledgeVideoQueueTimeoutError,
+)
 from app.core.knowledge import DOCUMENT_CONTENT_LENGTH
 from app.core.logging import get_logger
 from app.core.media_tools import (
@@ -44,6 +49,7 @@ MEDIA_INPUT_OPTIONS = ("-v", "error", "-protocol_whitelist", "file")
 MEDIA_METADATA_FIELDS = "format=duration:stream=codec_type"
 VIDEO_HEADING = "第{}段（{}–{}）"
 SECONDS_PER_MINUTE = 60
+MILLISECONDS_PER_SECOND = 1000
 ASR_DEVICE = "cpu"
 ASR_COMPUTE_TYPE = "int8"
 ASR_WORKERS = 1
@@ -52,6 +58,7 @@ VIDEO_NO_AUDIO_MESSAGE = "视频没有音轨，无法转写"
 VIDEO_EXTRACT_FAILED_MESSAGE = "视频音轨提取失败，请检查文件是否损坏"
 VIDEO_MODEL_UNAVAILABLE_MESSAGE = "服务器语音转写模型未就绪，请运行媒体准备脚本并查看探测日志"
 VIDEO_TRANSCRIBE_FAILED_MESSAGE = "视频语音转写失败，请检查音轨是否完整"
+VIDEO_PARSE_TIMEOUT_MESSAGE = "视频解析超时，请缩短或拆分视频后重试"
 VIDEO_EMPTY_MESSAGE = "视频未转写到文字，请检查音轨中的语音"
 VIDEO_CONTENT_LIMIT_MESSAGE = f"视频转写正文不能超过 {DOCUMENT_CONTENT_LENGTH} 字，请拆分后上传"
 MEDIA_TOOL_MISSING_MESSAGE = "服务器的 {} 未就绪，请运行媒体准备脚本并查看探测日志"
@@ -59,6 +66,16 @@ logger = get_logger(__name__)
 
 # 新手注意：限流器像单人工作台，每个服务进程共用一份模型，避免同时加载多份权重。
 asr_limiter = CapacityLimiter(ASR_WORKERS)
+
+
+@dataclass(frozen=True)
+class VideoTranscription:
+    """可从工作进程返回的字幕和分段计时。"""
+
+    drafts: list[ChunkDraft]
+    load_ms: float
+    transcribe_ms: float
+    worker_pid: int
 
 
 # 做什么：取得视频处理必须使用的绝对工具路径
@@ -211,23 +228,26 @@ def collect_video_drafts(subtitles: Iterable[tuple[float, float, str]], duration
 
 # 做什么：加载本地模型，运行逐窗转写并处理音轨异常
 # 入参：WAV 路径、可选视频时长以及模型位置
-# 返回：可入库切片；模型与转写错误各带明确文案
-def transcribe_audio(audio_path: str, duration: float | None, model_name: str, cache_dir: str) -> list[ChunkDraft]:
+# 返回：可入库切片及工作进程耗时；模型与转写错误各带明确文案
+def transcribe_audio(audio_path: str, duration: float | None, model_name: str, cache_dir: str) -> VideoTranscription:
+    started_at = perf_counter()
     model = load_video_model(model_name, cache_dir)
+    loaded_at = perf_counter()
     try:
         with closing(iter_subtitles(model, audio_path)) as subtitles:
-            return collect_video_drafts(subtitles, duration)
+            drafts = collect_video_drafts(subtitles, duration)
     except (EOFError, OSError, RuntimeError, TypeError, ValueError, wave.Error) as error:
         raise KnowledgeUploadParseError(VIDEO_TRANSCRIBE_FAILED_MESSAGE) from error
+    return VideoTranscription(drafts, (loaded_at - started_at) * MILLISECONDS_PER_SECOND,
+                              (perf_counter() - loaded_at) * MILLISECONDS_PER_SECOND, getpid())
 
 
 # 做什么：探测视频、抽音轨，然后在可终止的工作进程转写
-# 入参：视频原件的临时路径及后缀
-# 返回：字幕切片；包括取消在内的退出路径都会清理音轨文件
-async def parse_video(path: str, suffix: str) -> list[ChunkDraft]:
+# 入参：视频原件临时路径、后缀和转写配置
+# 返回：字幕及加载计时；包括取消在内的退出路径都会清理音轨文件
+async def parse_video_in_worker(path: str, suffix: str, settings: Settings) -> VideoTranscription:
     demuxer = VIDEO_DEMUXERS[suffix]
     duration = await probe_video(path, demuxer)
-    settings = get_settings()
     model_name = settings.knowledge_asr_model
     if settings.knowledge_asr_model_dir:
         model_name = str(project_path(settings.knowledge_asr_model_dir))
@@ -239,7 +259,36 @@ async def parse_video(path: str, suffix: str) -> list[ChunkDraft]:
         await extract_video_audio(path, demuxer, audio_path)
         return await to_process.run_sync(
             transcribe_audio, audio_path, duration, model_name, cache_dir,
-            cancellable=True, limiter=asr_limiter,
+            cancellable=True, limiter=None,
         )
     finally:
         Path(audio_path).unlink()
+
+
+# 做什么：在独立时间内排队，获得名额后再开始执行时钟
+# 入参：已接收并探测格式的视频原件与后缀
+# 返回：字幕切片；排队超时和执行超时分别报告
+async def parse_video(path: str, suffix: str) -> list[ChunkDraft]:
+    settings = get_settings()
+    queued_at = perf_counter()
+    # 新手注意：就像先在窗口取号，轮到自己后才开始算办理时间。
+    try:
+        with fail_after(settings.document_video_queue_timeout_seconds):
+            await asr_limiter.acquire()
+    except TimeoutError as error:
+        wait_ms = (perf_counter() - queued_at) * MILLISECONDS_PER_SECOND
+        logger.warning("视频转写排队超时 | queued_ms=%.1f", wait_ms)
+        raise KnowledgeVideoQueueTimeoutError() from error
+
+    queued_ms = (perf_counter() - queued_at) * MILLISECONDS_PER_SECOND
+    try:
+        with fail_after(settings.document_video_parse_timeout_seconds):
+            transcription = await parse_video_in_worker(path, suffix, settings)
+    except TimeoutError as error:
+        logger.warning("视频解析超时 | queued_ms=%.1f", queued_ms)
+        raise KnowledgeUploadTimeoutError(VIDEO_PARSE_TIMEOUT_MESSAGE) from error
+    finally:
+        asr_limiter.release()
+    logger.info("视频转写完成 | queued_ms=%.1f | load_ms=%.3f | transcribe_ms=%.1f | app_pid=%s | worker_pid=%s",
+                queued_ms, transcription.load_ms, transcription.transcribe_ms, getpid(), transcription.worker_pid)
+    return transcription.drafts

@@ -12,7 +12,7 @@ from app.core.knowledge import DocumentStatus, FileKind
 from app.core.media_tools import FFMPEG, TESSERACT, inspect_ocr, resolve_media_tool
 from tests.test_knowledge import DOCUMENT_URL, document_bases, knowledge_client, knowledge_sessions, owner_headers
 from tests.test_knowledge_file_upload import FILE_URL
-from tests.test_knowledge_media_upload import upload_temp_dir
+from tests.test_knowledge_media_upload import assert_no_video_temporaries, upload_temp_dir
 
 pytestmark = pytest.mark.smoke
 
@@ -92,4 +92,4 @@ def test_whisper_transcribes_uploaded_video(
     assert VIDEO_TIMELINE.fullmatch(first["heading_path"])
     assert "meeting" in first["content"].lower() and "starts" in first["content"].lower()
     assert (first["char_start"], first["char_end"]) == (0, len(first["content"]))
-    assert list(upload_temp_dir.glob("fengxuan-video-*")) == []
+    assert_no_video_temporaries(upload_temp_dir)

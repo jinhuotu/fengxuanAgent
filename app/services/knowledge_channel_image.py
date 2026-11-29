@@ -6,8 +6,9 @@ from subprocess import CalledProcessError, TimeoutExpired, run
 from PIL import Image
 
 from app.core.config import get_settings
-from app.core.errors import KnowledgeMediaUnavailableError, KnowledgeUploadContentError, KnowledgeUploadParseError
-from app.core.knowledge import DOCUMENT_FILE_PARSE_TIMEOUT_SECONDS
+from app.core.errors import (
+    KnowledgeMediaUnavailableError, KnowledgeUploadContentError, KnowledgeUploadParseError, KnowledgeUploadTimeoutError,
+)
 from app.core.media_tools import TESSDATA_OPTION, TESSERACT, inspect_ocr, log_missing_tool, resolve_media_tool
 from app.rag.chunking import ChunkDraft
 from app.services.knowledge_channel_common import make_draft
@@ -19,6 +20,7 @@ BLANK_LINE = re.compile(r"\n[^\S\n]*\n")
 IMAGE_INVALID_MESSAGE = "图片无法解码，请检查文件是否损坏"
 OCR_ENGINE_MISSING_MESSAGE = "服务器 OCR 引擎或语言包未就绪，请运行媒体准备脚本并查看探测日志"
 OCR_FAILED_MESSAGE = "图片 OCR 失败，请检查图片是否清晰、完整"
+OCR_TIMEOUT_MESSAGE = "图片文字识别超时，请裁剪或缩小图片后重试"
 OCR_EMPTY_MESSAGE = "图片未识别到文字，请换更清晰的图片"
 OCR_INPUT = "stdin"
 OCR_OUTPUT = "stdout"
@@ -51,11 +53,13 @@ def recognize_text(image_bytes: bytes) -> str:
         command.extend([TESSDATA_OPTION, str(ocr.tessdata)])
     try:
         result = run(command, input=image_bytes, capture_output=True, check=True,
-                     timeout=DOCUMENT_FILE_PARSE_TIMEOUT_SECONDS)
+                     timeout=settings.document_image_ocr_timeout_seconds)
     except OSError as error:
         log_missing_tool(TESSERACT, settings)
         raise KnowledgeMediaUnavailableError(OCR_ENGINE_MISSING_MESSAGE) from error
-    except (CalledProcessError, TimeoutExpired) as error:
+    except TimeoutExpired as error:
+        raise KnowledgeUploadTimeoutError(OCR_TIMEOUT_MESSAGE) from error
+    except CalledProcessError as error:
         raise KnowledgeUploadParseError(OCR_FAILED_MESSAGE) from error
     return result.stdout.decode("utf-8")
 

@@ -37,6 +37,8 @@ CODE_KNOWLEDGE_UPLOAD_PARSE = 4007
 CODE_KNOWLEDGE_UPLOAD_CONTENT = 4008
 CODE_KNOWLEDGE_UPLOAD_TIMEOUT = 4009
 CODE_KNOWLEDGE_MEDIA_UNAVAILABLE = 4010
+CODE_KNOWLEDGE_VIDEO_QUEUE_TIMEOUT = 4011
+CODE_KNOWLEDGE_VIDEO_RECEIVE_TIMEOUT = 4012
 CODE_PLAN_GOAL_NOT_FOUND = 6001
 CODE_PLAN_KEY_RESULT_NOT_FOUND = 6002
 CODE_PLAN_PROJECT_NOT_FOUND = 6003
@@ -252,6 +254,23 @@ class KnowledgeMediaUnavailableError(KnowledgeUploadParseError):
     code = CODE_KNOWLEDGE_MEDIA_UNAVAILABLE
     http_status = 503
     message = "服务器媒体引擎未就绪，请先运行媒体准备脚本"
+
+
+# 做什么：提示视频等待转写名额超时
+# 入参：无，使用固定的重试引导
+# 返回：由全局处理器转成 503/4011
+class KnowledgeVideoQueueTimeoutError(BusinessError):
+    code = CODE_KNOWLEDGE_VIDEO_QUEUE_TIMEOUT
+    http_status = 503
+    message = "视频转写排队超时，请稍后重新上传"
+
+
+# 做什么：提示视频接收超时
+# 入参：无，使用固定的上传引导
+# 返回：由全局处理器转成 408/4012
+class KnowledgeVideoReceiveTimeoutError(KnowledgeUploadTimeoutError):
+    code = CODE_KNOWLEDGE_VIDEO_RECEIVE_TIMEOUT
+    message = "视频接收超时，请检查网络或压缩视频后重试"
 
 
 # 做什么：统一处理不存在、已删除或不属于当前用户的目标

@@ -5,9 +5,10 @@ from functools import partial
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from anyio import CancelScope, current_time, fail_after, to_thread
+from anyio import current_time, fail_after, to_thread
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.errors import (
     BusinessError,
     KnowledgeUploadInvalidError,
@@ -15,13 +16,14 @@ from app.core.errors import (
     KnowledgeUploadSizeError,
     KnowledgeUploadTimeoutError,
     KnowledgeUploadTypeError,
+    KnowledgeVideoReceiveTimeoutError,
 )
 from app.core.knowledge import (
     DOCUMENT_FILE_MAX_BYTES,
     DOCUMENT_FILE_PARSE_TIMEOUT_SECONDS,
+    DOCUMENT_IMAGE_REQUEST_GRACE_SECONDS,
     DOCUMENT_TITLE_LENGTH,
     DOCUMENT_VIDEO_MAX_BYTES,
-    DOCUMENT_VIDEO_PARSE_TIMEOUT_SECONDS,
     DOCUMENT_VIDEO_SIZE_ERROR,
     FILE_EXTENSION_KINDS,
     FileKind,
@@ -29,6 +31,7 @@ from app.core.knowledge import (
 from app.core.logging import get_logger
 from app.schemas.knowledge import KnowledgeDocumentItem
 from app.services.knowledge import require_owned_knowledge_base
+from app.services.knowledge_channel_image import OCR_TIMEOUT_MESSAGE
 from app.services.knowledge_channel_common import ParsedFile
 from app.services.knowledge_channel_registry import parse_file, parse_video_file
 from app.services.knowledge_document_store import create_file_knowledge_document
@@ -132,11 +135,46 @@ async def write_multipart_file(
     return writer.finish()
 
 
+# 做什么：给图片解析独立预算，其他小文件继续沿用接收后的剩余时间
+# 入参：文件名、已接收的临时文件和小文件的原截止时间
+# 返回：解析结果；包括 OCR 子进程在内的超时返回 408
+async def parse_small_upload(upload_name: UploadName, path: Path, receive_deadline: float) -> FileUploadPayload:
+    is_image = FILE_EXTENSION_KINDS.get(upload_name.suffix) == FileKind.IMAGE
+    parse_seconds = receive_deadline - current_time()
+    if is_image:
+        parse_seconds = get_settings().document_image_ocr_timeout_seconds + DOCUMENT_IMAGE_REQUEST_GRACE_SECONDS
+    try:
+        with fail_after(parse_seconds):
+            file_bytes = await to_thread.run_sync(path.read_bytes)
+            # 放弃等待后解析线程只持有字节，外层仍可立刻清理临时文件。
+            return await to_thread.run_sync(parse_file_upload, upload_name, file_bytes, abandon_on_cancel=True)
+    except TimeoutError as error:
+        if is_image:
+            raise KnowledgeUploadTimeoutError(OCR_TIMEOUT_MESSAGE) from error
+        raise
+
+
+# 做什么：在接收预算内写完文件，视频接收超时单独提示
+# 入参：已建立的写入器、剩余请求体及接收截止时间
+# 返回：写入字节数；请求接收超时抛业务错误
+async def receive_file_bytes(
+    writer: MultipartFileWriter, first_chunk: bytes, chunks: AsyncIterator[bytes],
+    deadline: float, is_video: bool,
+) -> int:
+    try:
+        with fail_after(deadline - current_time()):
+            return await write_multipart_file(writer, first_chunk, chunks)
+    except TimeoutError as error:
+        if is_video:
+            raise KnowledgeVideoReceiveTimeoutError() from error
+        raise
+
+
 # 做什么：把唯一的文件字段逐段写入临时文件，解析结束后删除原件
-# 入参：分隔标记、文件名、文件头中剩余正文、后续请求块
+# 入参：分隔标记、文件名和请求块、接收截止时间
 # 返回：解析好的载荷；任何失败都先清理自己的临时文件
 async def receive_and_parse(
-    boundary: bytes, upload_name: UploadName, first_chunk: bytes, chunks: AsyncIterator[bytes],
+    boundary: bytes, upload_name: UploadName, first_chunk: bytes, chunks: AsyncIterator[bytes], deadline: float,
 ) -> FileUploadPayload:
     is_video, byte_limit, prefix, size_error = upload_file_limits(upload_name.suffix)
     # 新手注意：临时文件像取号寄存柜，文件名由系统生成，解析完按自己的号码清理。
@@ -145,41 +183,39 @@ async def receive_and_parse(
     try:
         with temporary_file:
             writer = MultipartFileWriter(temporary_file, boundary, byte_limit, size_error)
-            file_size = await write_multipart_file(writer, first_chunk, chunks)
+            file_size = await receive_file_bytes(writer, first_chunk, chunks, deadline, is_video)
         if is_video:
             return await parse_video_upload(upload_name, temporary_path, file_size)
-        # 字节通道超时后可以自行结束，此时工作线程已经不依赖磁盘文件。
-        file_bytes = await to_thread.run_sync(temporary_path.read_bytes)
-        return await to_thread.run_sync(parse_file_upload, upload_name, file_bytes, abandon_on_cancel=True)
+        return await parse_small_upload(upload_name, temporary_path, deadline)
     finally:
         temporary_path.unlink()
 
 
-# 做什么：限量读取文件头，并按后缀调整当前上传的总时限
-# 入参：Content-Type、请求流、取消范围和接收开始时刻
+# 做什么：限量读取文件头，然后为文件正文确定接收截止时间
+# 入参：Content-Type 和请求流
 # 返回：解析好的载荷；格式、大小或时限无效时拒绝
-async def receive_multipart(
-    content_type: str, body: AsyncIterable[bytes], timeout: CancelScope, started_at: float,
-) -> FileUploadPayload:
+async def receive_multipart(content_type: str, body: AsyncIterable[bytes]) -> FileUploadPayload:
+    started_at = current_time()
     boundary = multipart_boundary(content_type)
     chunks = iter_multipart_chunks(body)
-    filename, first_chunk = await read_upload_header(chunks, boundary)
+    # 尚未知道文件类型，先沿用短时限保护文件头接收。
+    with fail_after(DOCUMENT_FILE_PARSE_TIMEOUT_SECONDS):
+        filename, first_chunk = await read_upload_header(chunks, boundary)
     upload_name = parse_upload_name(filename)
+    receive_seconds = DOCUMENT_FILE_PARSE_TIMEOUT_SECONDS
     if FILE_EXTENSION_KINDS.get(upload_name.suffix) == FileKind.VIDEO:
-        timeout.deadline = started_at + DOCUMENT_VIDEO_PARSE_TIMEOUT_SECONDS
-    return await receive_and_parse(boundary, upload_name, first_chunk, chunks)
+        receive_seconds = get_settings().document_video_receive_timeout_seconds
+    return await receive_and_parse(boundary, upload_name, first_chunk, chunks, started_at + receive_seconds)
 
 
-# 做什么：给接收和解析设共同的时间上限，并屏蔽解析器内部细节
+# 做什么：执行分阶段接收和解析，并屏蔽解析器内部细节
 # 入参：请求类型和字节流，关联用户及知识库编号
 # 返回：解析好的载荷；超时、封装错误和格式错误返回业务异常
 async def prepare_file_upload(
     content_type: str, body: AsyncIterable[bytes], owner_id: int, knowledge_base_id: int,
 ) -> FileUploadPayload:
     try:
-        started_at = current_time()
-        with fail_after(DOCUMENT_FILE_PARSE_TIMEOUT_SECONDS) as timeout:
-            return await receive_multipart(content_type, body, timeout, started_at)
+        return await receive_multipart(content_type, body)
     except TimeoutError as error:
         raise KnowledgeUploadTimeoutError() from error
     except BusinessError:

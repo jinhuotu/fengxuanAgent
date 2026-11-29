@@ -23,7 +23,7 @@
 
 ```powershell
 $env:PASSWORD_PEPPER = Read-Host -MaskInput '输入已保存的 PASSWORD_PEPPER'
-uv run --no-sync uvicorn app.main:app --reload --port 8081
+uv run --no-sync uvicorn app.main:app --reload --loop asyncio:ProactorEventLoop --port 8081
 ```
 
 登录和改密所提交的密码最多 128 个 UTF-8 字节。设置新密码时至少输入 8 个字符。
@@ -33,7 +33,7 @@ uv run --no-sync uvicorn app.main:app --reload --port 8081
 uv sync
 
 # 启动开发服务（改代码自动重启）
-uv run uvicorn app.main:app --reload --port 8081
+uv run uvicorn app.main:app --reload --loop asyncio:ProactorEventLoop --port 8081
 
 # 启动后自检：浏览器打开 http://127.0.0.1:8081/docs 能看到接口文档即成功
 
@@ -213,15 +213,24 @@ docker compose --profile verify stop mysql-verify
 
 新 Windows 机器先运行准备脚本，再在全新的 PowerShell 中验证。脚本复用已有工具，缺失时从 Gyan、Tesseract 和 Hugging Face 准备本地依赖。项目缓存中的工具可以直接使用，无需为媒体工具改 PATH。
 
+Windows 使用 `--reload` 或多个 worker 时，启动命令须加 `--loop asyncio:ProactorEventLoop`，使视频通道可以启动 FFmpeg 和转写子进程。多个 worker 在不同应用进程内各持有自己的模型。Linux 启动命令沿用默认事件循环。
+
 ```powershell
 # 幂等准备二进制、语言包和模型，结束后自动跑三项真实冒烟
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/prepare_media_tools.ps1
 
 # 验证真实 OCR、MP4 和 WebM，使用隔离 SQLite
 uv run --no-sync --no-env-file python -m pytest tests/test_smoke_knowledge_media.py -m smoke -q
+
+# Windows 多 worker 启动示例。不要同时使用 --reload。
+uv run --no-sync uvicorn app.main:app --workers 2 --loop asyncio:ProactorEventLoop --port 8081
 ```
 
 部署可通过 `KNOWLEDGE_FFMPEG_DIR` 指定 `ffmpeg` 与 `ffprobe` 所在目录，通过 `KNOWLEDGE_TESSERACT_PATH` 指定可执行文件。`KNOWLEDGE_OCR_LANGUAGES` 默认 `chi_sim+eng`，中文包缺失且英文可用时降级至英文。`KNOWLEDGE_ASR_MODEL` 默认 `small`，`KNOWLEDGE_ASR_MODEL_DIR` 可指定已解包权重。`KNOWLEDGE_ASR_CACHE_DIR` 默认 `.cache/faster-whisper`，相对路径都按项目根目录解析。启动后访问 `/health/media` 查看本次检查的结果，工具、语言或模型缺失时返回 `503/4010`。补齐后重启服务，再核对状态。
+
+视频接收、等名额、解析分别使用 `DOCUMENT_VIDEO_RECEIVE_TIMEOUT_SECONDS`（300 秒）、`DOCUMENT_VIDEO_QUEUE_TIMEOUT_SECONDS`（300 秒）和 `DOCUMENT_VIDEO_PARSE_TIMEOUT_SECONDS`（900 秒）。文件头尚无法判定类型时沿用 30 秒保护，识别为视频后从请求开始计算接收预算。图片用 `DOCUMENT_IMAGE_OCR_TIMEOUT_SECONDS`（120 秒）约束 Tesseract，后端图片解析请求另外留 10 秒校验和收尾。把这些环境变量调高时，浏览器和反向代理也需要足够的等待时间。默认浏览器等待视频 26 分钟、图片 3 分钟。
+
+超时返回 `408/4012`（视频接收）、`503/4011`（视频排队）或 `408/4009`（解析，包括图片文字识别）。成功转写日志记录 `queued_ms`、`load_ms`、`transcribe_ms`、`app_pid`、`worker_pid`，便于区分排队与模型加载。
 
 ## 二之六、提交前自动检查
 
