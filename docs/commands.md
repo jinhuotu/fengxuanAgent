@@ -228,7 +228,7 @@ uv run --no-sync uvicorn app.main:app --workers 2 --loop asyncio:ProactorEventLo
 
 部署可通过 `KNOWLEDGE_FFMPEG_DIR` 指定 `ffmpeg` 与 `ffprobe` 所在目录，通过 `KNOWLEDGE_TESSERACT_PATH` 指定可执行文件。`KNOWLEDGE_OCR_LANGUAGES` 默认 `chi_sim+eng`，中文包缺失且英文可用时降级至英文。`KNOWLEDGE_ASR_MODEL` 默认 `small`，`KNOWLEDGE_ASR_MODEL_DIR` 可指定已解包权重。`KNOWLEDGE_ASR_CACHE_DIR` 默认 `.cache/faster-whisper`，相对路径都按项目根目录解析。启动后访问 `/health/media` 查看本次检查的结果，工具、语言或模型缺失时返回 `503/4010`。补齐后重启服务，再核对状态。
 
-视频接收、等名额、解析分别使用 `DOCUMENT_VIDEO_RECEIVE_TIMEOUT_SECONDS`（300 秒）、`DOCUMENT_VIDEO_QUEUE_TIMEOUT_SECONDS`（300 秒）和 `DOCUMENT_VIDEO_PARSE_TIMEOUT_SECONDS`（900 秒）。文件头尚无法判定类型时沿用 30 秒保护，识别为视频后从请求开始计算接收预算。图片用 `DOCUMENT_IMAGE_OCR_TIMEOUT_SECONDS`（120 秒）约束 Tesseract，后端图片解析请求另外留 10 秒校验和收尾。把这些环境变量调高时，浏览器和反向代理也需要足够的等待时间。默认浏览器等待视频 26 分钟、图片 3 分钟。
+视频接收、等名额、解析分别使用 `DOCUMENT_VIDEO_RECEIVE_TIMEOUT_SECONDS`（300 秒）、`DOCUMENT_VIDEO_QUEUE_TIMEOUT_SECONDS`（600 秒）和 `DOCUMENT_VIDEO_PARSE_TIMEOUT_SECONDS`（900 秒）。文件头尚无法判定类型时沿用 30 秒保护，识别为视频后从请求开始计算接收预算。图片用 `DOCUMENT_IMAGE_OCR_TIMEOUT_SECONDS`（120 秒）约束 Tesseract，后端图片解析请求另外留 10 秒校验和收尾。把这些环境变量调高时，浏览器和反向代理也需要足够的等待时间。默认浏览器等待视频 26 分钟、图片 3 分钟。
 
 超时返回 `408/4012`（视频接收）、`503/4011`（视频排队）或 `408/4009`（解析，包括图片文字识别）。成功转写日志记录 `queued_ms`、`load_ms`、`transcribe_ms`、`app_pid`、`worker_pid`，便于区分排队与模型加载。
 
