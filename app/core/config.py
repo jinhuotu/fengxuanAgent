@@ -123,7 +123,7 @@ class Settings(BaseSettings):
     knowledge_asr_model: str = Field(default=DEFAULT_KNOWLEDGE_ASR_MODEL, min_length=1)
     knowledge_asr_cache_dir: str = Field(default=DEFAULT_KNOWLEDGE_ASR_CACHE_DIR, min_length=1)
     document_upload_dir: str = Field(default=DEFAULT_DOCUMENT_UPLOAD_DIR, min_length=1)
-    document_parse_concurrency: int = Field(default=DEFAULT_DOCUMENT_PARSE_CONCURRENCY, ge=1)
+    document_parse_concurrency: int = Field(default=DEFAULT_DOCUMENT_PARSE_CONCURRENCY, ge=DEFAULT_DOCUMENT_PARSE_CONCURRENCY)
     document_video_receive_timeout_seconds: float = Field(default=DOCUMENT_VIDEO_RECEIVE_TIMEOUT_SECONDS, gt=0, allow_inf_nan=False)
     document_video_queue_timeout_seconds: float = Field(default=DOCUMENT_VIDEO_QUEUE_TIMEOUT_SECONDS, gt=0, allow_inf_nan=False)
     document_video_parse_timeout_seconds: float = Field(default=DOCUMENT_VIDEO_PARSE_TIMEOUT_SECONDS, gt=0, allow_inf_nan=False)

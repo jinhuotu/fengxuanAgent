@@ -6,7 +6,7 @@ from os import utime
 from threading import Barrier
 from time import time
 
-from anyio import Event, fail_after, run
+from anyio import CapacityLimiter, Event, fail_after, run
 import pytest
 from sqlalchemy import URL, create_engine, select
 from sqlalchemy.orm import sessionmaker
@@ -15,14 +15,16 @@ from app.core.config import get_settings
 from app.core.errors import KnowledgeDocumentBusyError, KnowledgeUploadContentError
 from app.core.knowledge import (
     DOCUMENT_FAILURE_REASON_LENGTH, DOCUMENT_ORPHAN_FILE_SECONDS, DOCUMENT_TASK_CLAIM_SECONDS,
-    DOCUMENT_TASK_MAX_ATTEMPTS, DocumentSource, DocumentStatus,
+    DOCUMENT_TASK_MAX_ATTEMPTS, DocumentSource, DocumentStatus, FileKind,
 )
 from app.db.base import Base
 from app.models.knowledge import KnowledgeBase, KnowledgeChunk, KnowledgeDocument
 from app.services import document_task_runner, document_task_store, document_tasks
+from app.services import knowledge_channel_video
 from app.services.document_task_store import INTERRUPTED_REASON, QUEUE_TIMEOUT_REASON, task_time
 from app.services.document_upload_files import document_source_path
 from app.services.knowledge_channel_common import ParsedFile
+from app.rag.chunking import split_document
 
 OWNER_ID = 1
 BASE_ID = 1
@@ -30,6 +32,9 @@ DOCUMENT_ID = 1
 ORIGINAL_NAME = "资料.txt"
 ORIGINAL_TEXT = "这里是可检索的后台任务正文。"
 CHANGED_STATUS_TIMEOUT = 5
+VIDEO_TASK_IDS = (1, 2, 3)
+PDF_TASK_ID = 4
+EXTERNAL_ASR_BORROWER = "occupied-asr"
 
 
 # 做什么：为例子准备可并发访问的独立 SQLite 文件和独立原件目录
@@ -50,9 +55,9 @@ def document_task_sessions(tmp_path, monkeypatch):
 
 
 # 做什么：写入已拥有的文件任务，模拟上传事务已经提交
-# 入参：会话工厂、状态、认领时间和已认领次数
+# 入参：会话工厂、状态、认领时间、已认领次数和文件类型
 # 返回：已存在的持久原件路径
-def seed_task(sessions, status=DocumentStatus.PENDING, claimed_at=None, attempt_count=0):
+def seed_task(sessions, status=DocumentStatus.PENDING, claimed_at=None, attempt_count=0, file_kind=FileKind.TEXT):
     original = document_source_path(DOCUMENT_ID, OWNER_ID, BASE_ID, ORIGINAL_NAME)
     original.parent.mkdir(parents=True, exist_ok=True)
     original.write_text(ORIGINAL_TEXT, encoding="utf-8")
@@ -60,7 +65,7 @@ def seed_task(sessions, status=DocumentStatus.PENDING, claimed_at=None, attempt_
         db_session.add(KnowledgeDocument(
             id=DOCUMENT_ID, owner_id=OWNER_ID, knowledge_base_id=BASE_ID, title="资料",
             raw_content="", char_count=0, status=status, source_type=DocumentSource.FILE,
-            file_name=ORIGINAL_NAME, file_size=original.stat().st_size,
+            file_name=ORIGINAL_NAME, file_size=original.stat().st_size, file_type=file_kind,
             claimed_at=claimed_at, attempt_count=attempt_count, updated_at=task_time(),
         ))
     return original
@@ -236,7 +241,93 @@ async def observe_worker_startup(sessions, monkeypatch):
 
 
 # 做什么：在扫描后的消费入口发出已启动信号
-# 入参：启动事件、会话工厂和限流信号量
+# 入参：启动事件、会话工厂和是否仅领取视频
 # 返回：无，交由 lifespan 结束测试
-async def signal_startup(started, sessions, capacity):
+async def signal_startup(started, sessions, video_only):
     started.set()
+
+
+# 做什么：在文档队头排入三个视频，再在队尾放一个 PDF
+# 入参：可独立提交的 SQLite 会话工厂
+# 返回：无；每条任务状态为 PENDING，真实解析由本用例控制
+def seed_video_and_pdf_tasks(sessions):
+    now = task_time()
+    with sessions.begin() as db_session:
+        for document_id in (*VIDEO_TASK_IDS, PDF_TASK_ID):
+            file_kind = FileKind.PDF if document_id == PDF_TASK_ID else FileKind.VIDEO
+            db_session.add(KnowledgeDocument(
+                id=document_id, owner_id=OWNER_ID, knowledge_base_id=BASE_ID, title="排队验证",
+                raw_content="", char_count=0, status=DocumentStatus.PENDING, source_type=DocumentSource.FILE,
+                file_type=file_kind, updated_at=now,
+            ))
+
+
+# 做什么：用和视频通道同一把限流器模拟视频，保留真实状态推进
+# 入参：共享 ASR 名额、会话、任务认领与原件路径
+# 返回：带真实切片形状的解析结果；视频只有获得 ASR 名额才继续
+async def emulate_document_parse(limiter, sessions, claim, path):
+    if claim.file_kind == FileKind.VIDEO:
+        async with limiter:
+            return ParsedFile(ORIGINAL_TEXT, split_document("视频解析", ORIGINAL_TEXT))
+    return ParsedFile(ORIGINAL_TEXT, split_document("PDF 解析", ORIGINAL_TEXT))
+
+
+# 做什么：在真实任务完成后记序并通知控制方
+# 入参：完成顺序、PDF 和全部任务的事件及真实任务参数
+# 返回：无；任务状态仍由生产执行器提交
+async def record_lane_completion(completed, pdf_done, all_done, sessions, claim):
+    await document_task_runner.execute_task(sessions, claim)
+    completed.append(claim.document_id)
+    if claim.document_id == PDF_TASK_ID:
+        pdf_done.set()
+    if len(completed) == PDF_TASK_ID:
+        all_done.set()
+
+
+# 做什么：ASR 被占用期间观察 PDF 完成，且视频仍在持久队列
+# 入参：已排队的任务及可替换的解析、限流边界
+# 返回：无；PDF 被饿死、视频提前认领或最终完成顺序错误时失败
+async def observe_video_and_pdf_lanes(sessions, monkeypatch):
+    limiter = CapacityLimiter(1)
+    limiter.acquire_on_behalf_of_nowait(EXTERNAL_ASR_BORROWER)
+    monkeypatch.setattr(knowledge_channel_video, "asr_limiter", limiter)
+    monkeypatch.setattr(document_task_runner, "prepare_task", partial(emulate_document_parse, limiter))
+    pdf_done, all_done = Event(), Event()
+    completed = []
+    monkeypatch.setattr(document_tasks, "execute_task", partial(record_lane_completion, completed, pdf_done, all_done))
+    async with document_tasks.worker_lifespan(sessions):
+        with fail_after(CHANGED_STATUS_TIMEOUT):
+            await pdf_done.wait()
+            with sessions() as db_session:
+                statuses = db_session.scalars(select(KnowledgeDocument.status).order_by(KnowledgeDocument.id)).all()
+            assert statuses == [DocumentStatus.PENDING] * len(VIDEO_TASK_IDS) + [DocumentStatus.READY]
+            limiter.release_on_behalf_of(EXTERNAL_ASR_BORROWER)
+            await all_done.wait()
+    assert completed == [PDF_TASK_ID, *VIDEO_TASK_IDS]
+
+
+# 做什么：回归队首的视频不能挡住 PDF 的认领和完成
+# 入参：隔离会话工厂与事件控制的 ASR 领用
+# 返回：无；旧的混用工作名额会在等待 PDF 时超时失败
+def test_video_backlog_does_not_starve_pdf(document_task_sessions, monkeypatch):
+    seed_video_and_pdf_tasks(document_task_sessions)
+    run(observe_video_and_pdf_lanes, document_task_sessions, monkeypatch)
+
+
+# 做什么：确认视频的认领跨过原 20 分钟边界后仍覆盖两段预算
+# 入参：已被认领的视频和受控任务时钟
+# 返回：无；预算未用完就被回收或预算过期后无法回收时失败
+def test_video_claim_is_not_recovered_before_its_total_budget(document_task_sessions, monkeypatch):
+    sessions = document_task_sessions
+    seed_task(sessions, file_kind=FileKind.VIDEO)
+    claimed, = document_task_store.claim_batch(sessions, 1, video_only=True, asr_available=True)
+    during_budget = claimed.claimed_at + timedelta(seconds=DOCUMENT_TASK_CLAIM_SECONDS + 1)
+    monkeypatch.setattr(document_task_store, "task_time", lambda: during_budget)
+    assert document_tasks.recover_tasks(sessions) == 0
+    assert read_task(sessions).status == DocumentStatus.PARSING
+    settings = get_settings()
+    combined = settings.document_video_queue_timeout_seconds + settings.document_video_parse_timeout_seconds
+    after_budget = claimed.claimed_at + timedelta(seconds=combined + 2)
+    monkeypatch.setattr(document_task_store, "task_time", lambda: after_budget)
+    assert document_tasks.recover_tasks(sessions) == 1
+    assert read_task(sessions).status == DocumentStatus.PENDING

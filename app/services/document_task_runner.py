@@ -35,7 +35,8 @@ async def parse_source(claim: DocumentClaim, path: Path) -> ParsedFile:
     budget = DOCUMENT_FILE_PARSE_TIMEOUT_SECONDS
     timeout_message = None
     if claim.file_kind == FileKind.VIDEO:
-        budget, timeout_message = settings.document_video_parse_timeout_seconds, VIDEO_PARSE_TIMEOUT_MESSAGE
+        budget = settings.document_video_queue_timeout_seconds + settings.document_video_parse_timeout_seconds
+        timeout_message = VIDEO_PARSE_TIMEOUT_MESSAGE
     elif claim.file_kind == FileKind.IMAGE:
         budget = settings.document_image_ocr_timeout_seconds + DOCUMENT_IMAGE_REQUEST_GRACE_SECONDS
         timeout_message = OCR_TIMEOUT_MESSAGE

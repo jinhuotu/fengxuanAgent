@@ -16,7 +16,7 @@ from app.services.chat_history import current_chat_time
 from app.services import chat_recovery
 from app.services.chat_turns import finish_turn, prepare_turn, save_partial_answer
 from app.schemas.chat import TurnResult
-from tests.chat_support import chat_sessions, new_turn
+from tests.chat_support import chat_sessions, file_chat_sessions, new_turn
 
 
 # 做什么：模拟退出后留下的生成占用和已提交正文
@@ -42,15 +42,15 @@ async def wait_for_recovery(sessions, turn):
 
 
 # 做什么：确认应用启动即自动恢复，并保留正文和有效请求
-# 入参：隔离会话工厂和替换工具
+# 入参：供后台线程独立取连接的隔离文件库和替换工具
 # 返回：无；启动、恢复或有效请求保护不正确时失败
-def test_lifespan_recovers_without_history_access(chat_sessions, monkeypatch):
-    expired_turn = new_turn(chat_sessions)
-    active_turn = new_turn(chat_sessions)
-    expire_turn(chat_sessions, expired_turn)
-    monkeypatch.setattr(database_session, "SessionLocal", chat_sessions)
+def test_lifespan_recovers_without_history_access(file_chat_sessions, monkeypatch):
+    expired_turn = new_turn(file_chat_sessions)
+    active_turn = new_turn(file_chat_sessions)
+    expire_turn(file_chat_sessions, expired_turn)
+    monkeypatch.setattr(database_session, "SessionLocal", file_chat_sessions)
     monkeypatch.setattr(get_settings(), "chat_recovery_enabled", True, raising=False)
-    asyncio.run(check_lifespan_recovery(chat_sessions, expired_turn, active_turn))
+    asyncio.run(check_lifespan_recovery(file_chat_sessions, expired_turn, active_turn))
 
 
 # 做什么：进入真实应用生命周期并验证数据库状态

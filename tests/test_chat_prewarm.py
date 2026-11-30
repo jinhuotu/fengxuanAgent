@@ -15,7 +15,8 @@ from app.models.chat import ChatMessage, ChatSession
 from app.schemas.chat import TurnResult
 from app.services.chat_turns import finish_turn, prepare_turn
 from tests.test_chat_cache import remember_cache, unexpected_query
-from tests.chat_support import chat_sessions, event_items, new_turn
+from tests.chat_support import event_items, new_turn
+from tests.chat_support import file_chat_sessions as chat_sessions
 from tests.test_chat_stream import completed_model
 from tests.test_chat_api import chat_client, user_headers
 from uuid import uuid4

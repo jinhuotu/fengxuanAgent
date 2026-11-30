@@ -10,8 +10,8 @@ from app.core.errors import (
     KnowledgeBaseNotFoundError, KnowledgeDocumentBusyError, KnowledgeDocumentNotFoundError, KnowledgeSourceGoneError,
 )
 from app.core.knowledge import (
-    DOCUMENT_TASK_CLAIM_SECONDS, DOCUMENT_TASK_MAX_ATTEMPTS, DOCUMENT_TASK_SCAN_LIMIT,
-    DocumentSource, DocumentStatus, DocumentTaskKind,
+    DOCUMENT_TASK_CLAIM_SECONDS, DOCUMENT_TASK_MAX_ATTEMPTS, DOCUMENT_TASK_POLL_SECONDS, DOCUMENT_TASK_SCAN_LIMIT,
+    DocumentSource, DocumentStatus, DocumentTaskKind, FileKind,
 )
 from app.models.knowledge import IS_NOT_DELETED, KnowledgeDocument
 from app.schemas.knowledge import KnowledgeDocumentTaskStatus
@@ -23,6 +23,7 @@ INTERRUPTED_REASON = "多次中断，请重新上传"
 QUEUE_TIMEOUT_REASON = "排队超时，请稍后重新上传"
 ACTIVE_STATUSES = (DocumentStatus.PARSING, DocumentStatus.CHUNKING, DocumentStatus.INDEXING)
 UNFINISHED_STATUSES = (DocumentStatus.PENDING, *ACTIVE_STATUSES)
+VIDEO_PARSE_TASK = and_(KnowledgeDocument.task_kind == DocumentTaskKind.PARSE_FILE, KnowledgeDocument.file_type == FileKind.VIDEO)
 
 
 @dataclass(frozen=True)
@@ -104,17 +105,21 @@ def claim_one(db_session: Session, document: KnowledgeDocument, now: datetime, q
     )
 
 
-# 做什么：按文档编号领取有空闲执行名额的一批任务
-# 入参：独立会话工厂和本批上限
+# 做什么：在视频或其他任务的独立名额内，按编号领取待解析任务
+# 入参：会话工厂、上限、是否仅领取视频解析任务和 ASR 名额可用性
 # 返回：已提交认领的任务；事务失败时无任务出队
-def claim_batch(sessions: sessionmaker[Session], limit: int) -> list[DocumentClaim]:
+def claim_batch(
+    sessions: sessionmaker[Session], limit: int, *, video_only: bool = False, asr_available: bool = False,
+) -> list[DocumentClaim]:
+    if video_only and not asr_available:
+        return []
     now = task_time()
-    expired = now - timedelta(seconds=DOCUMENT_TASK_CLAIM_SECONDS)
     queue_cutoff = now - timedelta(seconds=get_settings().document_video_queue_timeout_seconds)
     statement = select(KnowledgeDocument).where(
         KnowledgeDocument.is_deleted == IS_NOT_DELETED,
+        VIDEO_PARSE_TASK if video_only else ~VIDEO_PARSE_TASK,
         KnowledgeDocument.status.in_((DocumentStatus.PENDING, DocumentStatus.PARSING)),
-        or_(KnowledgeDocument.claimed_at <= expired, and_(
+        or_(expired_claim_filter(now), and_(
             KnowledgeDocument.status == DocumentStatus.PENDING, KnowledgeDocument.claimed_at.is_(None),
         )),
     ).order_by(KnowledgeDocument.id).limit(limit).with_for_update(skip_locked=True)
@@ -128,17 +133,30 @@ def claim_batch(sessions: sessionmaker[Session], limit: int) -> list[DocumentCla
     return claims
 
 
+# 做什么：计算可回收认领的条件，给视频留足两段预算
+# 入参：当前任务时间
+# 返回：普通任务维持原过期时限，视频时限覆盖总预算及一个轮询周期
+def expired_claim_filter(now: datetime):
+    settings = get_settings()
+    claimed = KnowledgeDocument.claimed_at
+    video_budget = settings.document_video_queue_timeout_seconds + settings.document_video_parse_timeout_seconds
+    video_lease = max(DOCUMENT_TASK_CLAIM_SECONDS, video_budget + DOCUMENT_TASK_POLL_SECONDS)
+    return or_(
+        and_(~VIDEO_PARSE_TASK, claimed <= now - timedelta(seconds=DOCUMENT_TASK_CLAIM_SECONDS)),
+        and_(VIDEO_PARSE_TASK, claimed <= now - timedelta(seconds=video_lease)),
+    )
+
+
 # 做什么：恢复中断的任务，并及时结束无人领取的过期排队
 # 入参：独立会话工厂
 # 返回：本批成功改变状态的数量；数据库错误由执行器重试
 def recover_batch(sessions: sessionmaker[Session]) -> int:
     now = task_time()
-    expired = now - timedelta(seconds=DOCUMENT_TASK_CLAIM_SECONDS)
     queue_cutoff = now - timedelta(seconds=get_settings().document_video_queue_timeout_seconds)
     statement = select(KnowledgeDocument).where(
         KnowledgeDocument.is_deleted == IS_NOT_DELETED,
         KnowledgeDocument.status.in_(UNFINISHED_STATUSES),
-        or_(KnowledgeDocument.claimed_at <= expired, and_(
+        or_(expired_claim_filter(now), and_(
             KnowledgeDocument.status == DocumentStatus.PENDING, KnowledgeDocument.claimed_at.is_(None),
             KnowledgeDocument.updated_at <= queue_cutoff,
         )),
