@@ -22,8 +22,7 @@
 
 ## 下一步与待定
 
-- 媒体上传部署：Nginx 的 `proxy_read_timeout` 默认 60 秒，后端在这段时间内没有返回数据时会先断开连接。部署时按上传接口静默等待的时长配置，并把取值写进 `docs/commands.md`。前端目前提示排队最多 5 分钟、请求上限 26 分钟，短于 P2 后端三段默认预算合计 30 分钟，部署时一并对齐。[Nginx 官方说明](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_read_timeout)
-- 回归测试：`tests/test_chat_stream.py::test_total_timeout_closes_upstream_and_marks_failed` 依赖真实的 50 ms 时钟。后续改为事件同步，确认模拟上游已开始后再触发超时，避免时序抖动导致提交钩子失败。
+- 媒体上传部署：Nginx 的 `proxy_read_timeout` 默认 60 秒，后端在这段时间内没有返回数据时会先断开连接。部署时按上传接口静默等待的时长配置，并把取值写进 `docs/commands.md`。[Nginx 官方说明](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_read_timeout)
 - 阶段四未开始；接什么、先做哪块，等用户定。
 - 迁移：源码 head 为 `c1a7e3d5b9f2`（用户软删除）；本机数据库仍停在 `d7f4e2a91c63`，待使用者执行 `uv run alembic upgrade head` 后核对 `alembic current`。
 - 服务端口：后端 8081、前端 5178、MySQL 3307（容器 `fengxuan-mysql`，库 `fengxuan_agent`）、Redis 6380。启动命令见 [命令文档](commands.md)。
@@ -277,3 +276,7 @@
 - 日期：2026-11-30。
 - 决定：P2 将 `DOCUMENT_VIDEO_QUEUE_TIMEOUT_SECONDS` 的默认值从 300 秒提高到 600 秒。
 - 原因：10 分钟样本的两次转写分别花费约 283 秒和 320 秒。两个请求同时上传时，300 秒可能在前一段转写释放名额前拒绝第二个请求。
+
+- 日期：2026-11-30。
+- 决定：P2 同步前端视频请求时限为 31 分钟，并让对话超时测试在模拟上游开始时主动触发真实的超时取消。
+- 原因：浏览器覆盖后端 30 分钟预算并预留 1 分钟。测试由上游开始事件控制触发顺序，继续校验上游关闭、超时错误码和失败落库。

@@ -2,6 +2,7 @@
 import asyncio
 import logging
 from functools import partial
+from math import inf
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 import pytest
@@ -168,12 +169,14 @@ def test_disconnect_before_first_event_releases_generation(chat_sessions):
     assert history_items(chat_sessions, turn.session_id)[1]["status"] == "interrupted"
 
 
-# 做什么：等待足够长的时间以触发总生成超时，并记录是否关闭
-# 入参：关闭标记列表、历史和问题
-# 返回：仅在未超时时返回一个片段，结束时一定标记关闭
-async def waiting_model(closed, history, question):
+# 做什么：上游开始等待首字时立即触发真实的总超时
+# 入参：关闭标记、可控超时对象、历史和问题
+# 返回：等待首字的生成器，被取消时记录关闭
+async def waiting_model(closed, deadline, history, question):
     try:
-        await asyncio.sleep(10)
+        # 新手注意：等上游已开始才按下超时按钮，快慢机器都会走到同一步。
+        deadline.reschedule(-inf)
+        await asyncio.Event().wait()
         yield ModelChunk.model_validate({"choices": [{"delta": {"content": "迟到"}}]})
     finally:
         closed.append(True)
@@ -183,14 +186,27 @@ async def waiting_model(closed, history, question):
 # 入参：隔离会话工厂和替换工具
 # 返回：无；超时必须明确失败且释放模型生成器
 def test_total_timeout_closes_upstream_and_marks_failed(chat_sessions, monkeypatch):
-    from functools import partial
     closed = []
-    monkeypatch.setattr(chat_stream, "stream_model", partial(waiting_model, closed))
-    monkeypatch.setattr(get_settings(), "llm_timeout_seconds", 0.05)
+    deadline = asyncio.Timeout(None)
+    start_timeout = MagicMock(return_value=deadline)
+    stream_asyncio = SimpleNamespace(timeout=start_timeout, create_task=asyncio.create_task,
+                                    wait=asyncio.wait, CancelledError=asyncio.CancelledError)
+    monkeypatch.setattr(chat_stream, "asyncio", stream_asyncio)
+    monkeypatch.setattr(chat_stream, "stream_model", partial(waiting_model, closed, deadline))
     turn = new_turn(chat_sessions)
-    events = event_items(asyncio.run(collect_stream(chat_sessions, turn)))
+
+    # 做什么：收集事件，并在事件循环关闭前确认上游已经收尾
+    # 入参：无，使用本用例的会话和生成上下文
+    # 返回：解析后的事件；仍有未关闭的上游时断言失败
+    async def collect_timeout_events():
+        response = await collect_stream(chat_sessions, turn)
+        assert closed == [True]
+        return event_items(response)
+
+    events = asyncio.run(collect_timeout_events())
+    start_timeout.assert_called_once_with(get_settings().llm_timeout_seconds)
+    assert deadline.expired()
     assert events[-1][0] == "error"
-    assert closed == [True]
     assert history_items(chat_sessions, turn.session_id)[1]["status"] == "failed"
     assert events[-1][1]["code"] == 5008
     assert history_items(chat_sessions, turn.session_id)[1]["error_code"] == "model_timeout"
