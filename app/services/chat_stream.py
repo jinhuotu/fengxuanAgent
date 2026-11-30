@@ -176,12 +176,10 @@ async def timed_events(sessions: SessionFactory, turn: PreparedTurn, result: Tur
 # 返回：模型事件流，提前关闭也会清理上游请求
 async def model_events(sessions: SessionFactory, turn: PreparedTurn, result: TurnResult) -> AsyncIterator[str]:
     work_context = await run_in_threadpool(load_work_context, sessions, turn.user_id, plan_today())
-    bundle = ReferenceBundle(reason="no_selection")
-    if turn.knowledge_base_id is not None:
-        bundle = await collect_references(
-            sessions, turn.user_id, turn.knowledge_base_id, turn.content,
-            reserved_tokens=estimate_text_tokens(work_context),
-        )
+    bundle = await collect_references(
+        sessions, turn.user_id, turn.knowledge_base_id, turn.content,
+        reserved_tokens=estimate_text_tokens(work_context), include_artifacts=True,
+    )
     if work_context:
         plan = await run_in_threadpool(load_context_plan, sessions, turn, bundle, work_context)
     else:
@@ -214,9 +212,9 @@ def log_references(turn: PreparedTurn, bundle: ReferenceBundle, work_context_cha
     block_bytes = len(bundle.block.encode("utf-8"))
     logger.log(
         log_level, "知识库检索 | session_id=%s | knowledge_base_id=%s | hit_count=%s | kept_count=%s | "
-        "dropped=%s | block_bytes=%s | elapsed_ms=%.1f | degraded=%s | reason=%s | work_context_chars=%s",
+        "dropped=%s | block_bytes=%s | elapsed_ms=%.1f | degraded=%s | reason=%s | work_context_chars=%s | artifact_hit_count=%s",
         turn.session_id, turn.knowledge_base_id, bundle.hit_count, len(bundle.items),
-        bundle.dropped, block_bytes, bundle.elapsed_ms, degraded, bundle.reason, work_context_chars,
+        bundle.dropped, block_bytes, bundle.elapsed_ms, degraded, bundle.reason, work_context_chars, bundle.artifact_hits,
     )
 
 

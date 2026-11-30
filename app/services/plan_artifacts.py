@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session
 
 from app.core.chat import MessageRole, MessageStatus
 from app.core.errors import BusinessError, PlanArtifactNotFoundError
+from app.core.logging import get_logger
 from app.core.plan import (
     ARTIFACT_CHAT_TITLE_LENGTH, ARTIFACT_CONTENT_LENGTH, ARTIFACT_FALLBACK_TITLE,
     ARTIFACT_INVALID_MESSAGE, ARTIFACT_SUMMARY_LENGTH, ARTIFACT_TOO_LONG_MESSAGE, ArtifactSource,
@@ -11,7 +12,10 @@ from app.core.plan import (
 from app.models.chat import ChatMessage, ChatSession
 from app.models.plan import IS_DELETED, IS_NOT_DELETED, PlanArtifact, PlanProject
 from app.schemas.plan import ArtifactCreate, ArtifactFromMessage, ArtifactItem, ArtifactListResponse, ArtifactSummary, ArtifactUpdate
+from app.services.plan_artifact_index import drop_artifact_index, index_artifact
 from app.services.plan_common import owned_filter, owned_project
+
+logger = get_logger(__name__)
 
 
 # 做什么：用一条查询返回成果及可见的计划标题
@@ -77,6 +81,16 @@ def _insert_artifact(db_session: Session, artifact: PlanArtifact) -> ArtifactIte
     return _artifact_item(db_session, artifact)
 
 
+# 做什么：成果已提交后尝试建立检索索引
+# 入参：已结束写事务的会话与成果详情
+# 返回：无；索引故障只记录成果编号和异常类型
+def _try_index_artifact(db_session: Session, artifact: ArtifactItem) -> None:
+    try:
+        index_artifact(db_session, artifact)
+    except Exception as error:
+        logger.warning("成果索引失败 | artifact_id=%s | error_type=%s", artifact.id, type(error).__name__)
+
+
 # 做什么：保存手工成果
 # 入参：写会话、用户编号、已校验的请求
 # 返回：新成果详情；失败时撤销写入
@@ -86,7 +100,9 @@ def create_artifact(db_session: Session, owner_id: int, payload: ArtifactCreate)
         project_id=payload.project_id, format=payload.format,
     )
     with db_session.begin():
-        return _insert_artifact(db_session, artifact)
+        item = _insert_artifact(db_session, artifact)
+    _try_index_artifact(db_session, item)
+    return item
 
 
 # 做什么：检查本人会话及已完成的助手消息
@@ -122,7 +138,9 @@ def create_artifact_from_message(db_session: Session, owner_id: int, payload: Ar
             owner_id=owner_id, project_id=payload.project_id, title=payload.title or default_title, content=content,
             source_kind=ArtifactSource.CHAT, source_session_id=payload.session_id, source_message_id=payload.message_id,
         )
-        return _insert_artifact(db_session, artifact)
+        item = _insert_artifact(db_session, artifact)
+    _try_index_artifact(db_session, item)
+    return item
 
 
 # 做什么：按时间倒序分页列出成果摘要
@@ -163,6 +181,9 @@ def update_artifact(db_session: Session, owner_id: int, artifact_id: int, payloa
     with db_session.begin():
         artifact = _owned_artifact(db_session, owner_id, artifact_id, lock=True)
         changes = payload.model_dump(exclude_unset=True, exclude_none=True)
+        needs_index = changes.get("title", artifact.title) != artifact.title or (
+            changes.get("content", artifact.content) != artifact.content
+        )
         if "project_id" in payload.model_fields_set:
             if payload.project_id is not None:
                 owned_project(db_session, owner_id, payload.project_id, lock=True)
@@ -170,7 +191,10 @@ def update_artifact(db_session: Session, owner_id: int, artifact_id: int, payloa
         for field_name, field_value in changes.items():
             setattr(artifact, field_name, field_value)
         db_session.flush()
-        return _artifact_item(db_session, artifact)
+        item = _artifact_item(db_session, artifact)
+    if needs_index:
+        _try_index_artifact(db_session, item)
+    return item
 
 
 # 做什么：软删除一个成果
@@ -180,3 +204,7 @@ def delete_artifact(db_session: Session, owner_id: int, artifact_id: int) -> Non
     with db_session.begin():
         artifact = _owned_artifact(db_session, owner_id, artifact_id, lock=True)
         artifact.is_deleted = IS_DELETED
+    try:
+        drop_artifact_index(db_session, artifact_id)
+    except Exception as error:
+        logger.warning("成果索引清理失败 | artifact_id=%s | error_type=%s", artifact_id, type(error).__name__)

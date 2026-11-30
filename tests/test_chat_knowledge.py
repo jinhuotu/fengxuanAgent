@@ -34,6 +34,7 @@ REFERENCE_CONTENT = "分段升温，逐段记录设定温度和实际读数。"
 REFERENCE = {
     "index": 1, "chunk_id": 8, "document_id": 3, "heading_path": "窑炉工艺手册 > 第3段",
     "char_start": 12, "char_end": 12 + len(REFERENCE_CONTENT), "score": 2.17,
+    "source_kind": 1, "artifact_id": None,
 }
 
 

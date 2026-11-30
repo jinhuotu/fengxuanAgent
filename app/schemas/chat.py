@@ -1,11 +1,11 @@
 """对话接口和服务之间交换的明确结构。"""
 from datetime import datetime
-from typing import Literal
+from typing import Literal, Self
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, SerializerFunctionWrapHandler, model_serializer, model_validator
 
-from app.core.chat import CHAT_DEFAULT_PAGE_SIZE, CHAT_INPUT_LENGTH, CHAT_MAX_PAGE_SIZE
+from app.core.chat import CHAT_DEFAULT_PAGE_SIZE, CHAT_INPUT_LENGTH, CHAT_MAX_PAGE_SIZE, ReferenceSource
 
 
 class ChatPageQuery(BaseModel):
@@ -39,11 +39,37 @@ class ChatSessionItem(BaseModel):
 class ChatMessageReference(BaseModel):
     index: int
     chunk_id: int
-    document_id: int
+    document_id: int | None
     heading_path: str
     char_start: int
     char_end: int
     score: float = Field(allow_inf_nan=False)
+    source_kind: ReferenceSource = ReferenceSource.DOCUMENT
+    artifact_id: int | None = None
+
+    # 做什么：校验引用类别与其来源编号一致
+    # 入参：经字段解析后的引用
+    # 返回：来源一致时返回引用，否则抛校验异常
+    @model_validator(mode="after")
+    def validate_source(self) -> Self:
+        if self.source_kind == ReferenceSource.DOCUMENT:
+            valid = self.document_id is not None and self.artifact_id is None
+        else:
+            valid = self.artifact_id is not None and self.document_id is None
+        if not valid:
+            raise ValueError("引用类别与来源编号不一致")
+        return self
+
+    # 做什么：保持升级前引用快照的字段形状
+    # 入参：Pydantic 内置序列化函数
+    # 返回：新快照含来源字段，旧快照保持原字段
+    @model_serializer(mode="wrap")
+    def serialize_source(self, serialize: SerializerFunctionWrapHandler) -> dict:
+        fields = serialize(self)
+        for field_name in ("source_kind", "artifact_id"):
+            if field_name not in self.model_fields_set:
+                fields.pop(field_name, None)
+        return fields
 
 
 class ChatMessageItem(BaseModel):

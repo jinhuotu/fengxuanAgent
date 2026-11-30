@@ -2,11 +2,12 @@
 from datetime import date, datetime
 from decimal import Decimal
 
-from sqlalchemy import BigInteger, Date, DateTime, Index, Integer, Numeric, String, Text, UniqueConstraint, func
+from sqlalchemy import BigInteger, Date, DateTime, Index, Integer, Numeric, SmallInteger, String, Text, UniqueConstraint, func
 from sqlalchemy.dialects.mysql import MEDIUMTEXT, TINYINT
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.plan import (
+    ARTIFACT_CHUNK_HEADING_LENGTH,
     ARTIFACT_TITLE_LENGTH,
     ArtifactFormat,
     ArtifactSource,
@@ -251,3 +252,29 @@ class PlanArtifact(Base):
     is_deleted: Mapped[int] = mapped_column(
         FLAG_TYPE, default=IS_NOT_DELETED, server_default=str(IS_NOT_DELETED), comment="软删除标记，零正常"
     )
+
+
+class PlanArtifactChunk(Base):
+    """记录成果切片及其在原文中的字符区间。"""
+
+    __tablename__ = "plan_artifact_chunks"
+    __table_args__ = (
+        UniqueConstraint("artifact_id", "chunk_index", name="uk_plan_artifact_chunks"),
+        Index("idx_plan_artifact_chunks_owner", "owner_id", "artifact_id", "chunk_index"),
+        # 新手注意：切片号像用过的凭证编号，删除后不能给新片段复用。
+        {"comment": "成果切片：保存检索片段与原文字符位置", "sqlite_autoincrement": True},
+    )
+
+    id: Mapped[int] = mapped_column(IDENTIFIER_TYPE, primary_key=True, autoincrement=True, comment="切片编号，自增")
+    artifact_id: Mapped[int] = mapped_column(BigInteger, comment="所属成果编号")
+    owner_id: Mapped[int] = mapped_column(BigInteger, comment=OWNER_COMMENT)
+    chunk_index: Mapped[int] = mapped_column(Integer, comment="成果内切片序号，从零开始")
+    heading_path: Mapped[str] = mapped_column(String(ARTIFACT_CHUNK_HEADING_LENGTH), comment="成果标题与段落路径")
+    content: Mapped[str] = mapped_column(Text, comment="切片正文")
+    char_start: Mapped[int] = mapped_column(Integer, comment="原文起始字符偏移，包含该位置")
+    char_end: Mapped[int] = mapped_column(Integer, comment="原文结束字符偏移，不包含该位置")
+    is_deleted: Mapped[int] = mapped_column(
+        SmallInteger().with_variant(Integer, "sqlite"), default=IS_NOT_DELETED,
+        server_default=str(IS_NOT_DELETED), comment="软删除标记，零表示正常，一表示删除",
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), comment="创建时间，东八区")

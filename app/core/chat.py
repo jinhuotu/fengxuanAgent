@@ -15,6 +15,13 @@ class MessageStatus(IntEnum):
     INTERRUPTED = 4
 
 
+class ReferenceSource(IntEnum):
+    """对话引用来自知识库文档或用户成果。"""
+
+    DOCUMENT = 1
+    ARTIFACT = 2
+
+
 ROLE_NAMES = {MessageRole.USER: "user", MessageRole.ASSISTANT: "assistant"}
 STATUS_NAMES = {
     MessageStatus.GENERATING: "generating", MessageStatus.COMPLETED: "completed",

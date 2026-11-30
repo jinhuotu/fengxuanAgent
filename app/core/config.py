@@ -115,6 +115,7 @@ class Settings(BaseSettings):
     qdrant_url: str = "http://127.0.0.1:6335"
     qdrant_api_key: SecretStr = SecretStr("")
     qdrant_collection: str = "fengxuan_chunks"
+    qdrant_artifact_collection: str = ""
     qdrant_timeout_seconds: float = Field(default=3, gt=0)
     knowledge_ffmpeg_dir: str | None = None  # 同时包含 ffmpeg 和 ffprobe，空值则自动查找
     knowledge_tesseract_path: str | None = None  # Tesseract 可执行文件，空值则自动查找
