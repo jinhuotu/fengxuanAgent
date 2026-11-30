@@ -1,4 +1,5 @@
 """按完整请求预算选择最近连续的完整轮次，不调用模型做摘要。"""
+from app.core.chat_errors import ModelContextBudgetError
 from app.llm.tokens import effective_input_budget, ensure_request_budget, estimate_message_tokens, estimate_request_tokens
 from app.rag.context import ReferenceBundle, compose_question
 from app.schemas.chat import ContextCandidates, ContextMessage, ContextPlan
@@ -24,19 +25,29 @@ def select_history(messages: list[ContextMessage], remaining_tokens: int) -> lis
 
 
 # 做什么：生成包含裁剪标记的请求计划，完整保留系统提示词和当前问题
-# 入参：有界历史候选、系统提示词、当前问题及可选检索结果
+# 入参：有界历史候选、系统提示词、当前问题及可选检索结果和工作背景
 # 返回：最终历史及预算统计；基本输入不适配时抛安全异常
 def plan_context(
     candidates: ContextCandidates, system_prompt: str, question: str, references: ReferenceBundle | None = None,
+    work_context: str = "",
 ) -> ContextPlan:
-    if references is not None:
-        question = compose_question(references.block, question, reason=references.reason)
-    base_tokens = ensure_request_budget(system_prompt, [], question)
+    bundle = references or ReferenceBundle()
+    model_question = compose_question(bundle.block, question, reason=bundle.reason, work_context=work_context)
+    try:
+        base_tokens = ensure_request_budget(system_prompt, [], model_question)
+    except ModelContextBudgetError:
+        # 背景属于可选信息，基本请求超限时先移除背景再检查一次。
+        if not work_context:
+            raise
+        work_context = ""
+        model_question = compose_question(bundle.block, question, reason=bundle.reason)
+        base_tokens = ensure_request_budget(system_prompt, [], model_question)
     input_budget = effective_input_budget()
     messages = select_history(candidates.messages, input_budget - base_tokens)
     return ContextPlan(
         messages=messages, input_token_budget=input_budget,
-        estimated_input_tokens=estimate_request_tokens(system_prompt, messages, question),
+        estimated_input_tokens=estimate_request_tokens(system_prompt, messages, model_question),
+        work_context=work_context,
         history_truncated=candidates.history_truncated or len(messages) < len(candidates.messages),
         latest_round_omitted=candidates.latest_round_omitted or (bool(candidates.messages) and not messages),
     )

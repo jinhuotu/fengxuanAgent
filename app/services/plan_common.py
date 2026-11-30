@@ -74,12 +74,13 @@ def owned_key_result(db_session: Session, owner_id: int, key_result_id: int) -> 
 
 
 # 做什么：查找本人名下的计划
-# 入参：数据库会话、用户编号、计划编号
+# 入参：数据库会话、用户编号、计划编号及是否加行锁
 # 返回：计划模型；不存在或不归本人时抛 404/6003
-def owned_project(db_session: Session, owner_id: int, project_id: int) -> PlanProject:
-    project = db_session.scalar(
-        select(PlanProject).where(PlanProject.id == project_id, owned_filter(PlanProject, owner_id))
-    )
+def owned_project(db_session: Session, owner_id: int, project_id: int, *, lock: bool = False) -> PlanProject:
+    statement = select(PlanProject).where(PlanProject.id == project_id, owned_filter(PlanProject, owner_id))
+    if lock:
+        statement = statement.with_for_update()
+    project = db_session.scalar(statement)
     if project is None:
         raise PlanProjectNotFoundError()
     return project

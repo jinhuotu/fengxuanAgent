@@ -100,6 +100,7 @@ class ContextPlan(BaseModel):
     input_token_budget: int
     reference_block: str = ""
     reference_bytes: int = 0
+    work_context: str = ""
 
 
 class TurnResult(BaseModel):

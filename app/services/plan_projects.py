@@ -1,13 +1,15 @@
 """计划（工作项目 / 学习主题）的增删改查与进度汇总。"""
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
-from app.core.errors import PlanDateRangeError
-from app.core.plan import TaskStatus
-from app.models.plan import IS_DELETED, PlanProject, PlanStudyItem, PlanTask
+from app.core.errors import BusinessError, PlanDateRangeError
+from app.core.plan import PROJECT_BASE_LIMIT, PROJECT_BASE_LIMIT_MESSAGE, TaskStatus
+from app.models.knowledge import KnowledgeBase
+from app.models.plan import IS_DELETED, PlanProject, PlanProjectBase, PlanStudyItem, PlanTask
 from app.schemas.plan import ProjectCreate, ProjectItem, ProjectListResponse, ProjectUpdate
 from app.services.plan_common import owned_filter, owned_goal, owned_project
 from app.services.plan_progress import project_percent
+from app.services.knowledge_document_store import require_owned_base
 
 
 # 做什么：校验计划日期区间，并确认所属目标归属本人
@@ -22,10 +24,12 @@ def check_project_refs(
         owned_goal(db_session, owner_id, goal_id)
 
 
-# 做什么：把计划行和任务统计算成公开字段
-# 入参：计划模型、计入统计的任务总数、已完成任务数
-# 返回：含进度的计划条目
-def build_project_item(project: PlanProject, task_total: int, task_done: int) -> ProjectItem:
+# 做什么：把计划行、任务统计和关联库算成公开字段
+# 入参：计划模型、任务总数、已完成任务数和可选关联编号
+# 返回：含进度与关联库的计划条目
+def build_project_item(
+    project: PlanProject, task_total: int, task_done: int, base_ids: list[int] | None = None,
+) -> ProjectItem:
     return ProjectItem(
         id=project.id,
         kind=project.kind,
@@ -38,6 +42,8 @@ def build_project_item(project: PlanProject, task_total: int, task_done: int) ->
         progress=project_percent(task_total, task_done),
         task_total=task_total,
         task_done=task_done,
+        knowledge_base_ids=base_ids or [],
+        knowledge_base_count=len(base_ids or []),
     )
 
 
@@ -71,7 +77,11 @@ def list_projects(db_session: Session, owner_id: int, kind: int | None) -> Proje
         statement = statement.where(PlanProject.kind == kind)
     project_rows = db_session.scalars(statement.order_by(PlanProject.status, PlanProject.id.desc())).all()
     counts = load_task_counts(db_session, owner_id)
-    items = [build_project_item(row, *counts.get(row.id, (0, 0))) for row in project_rows]
+    project_bases = load_project_bases(db_session, owner_id)
+    items = [
+        build_project_item(row, *counts.get(row.id, (0, 0)), base_ids=project_bases.get(row.id))
+        for row in project_rows
+    ]
     return ProjectListResponse(items=items)
 
 
@@ -113,7 +123,8 @@ def update_project(
             setattr(project, field_name, field_value)
         db_session.flush()
         counts = load_task_counts(db_session, owner_id)
-    return build_project_item(project, *counts.get(project_id, (0, 0)))
+        base_ids = list_project_bases(db_session, owner_id, project_id)
+    return build_project_item(project, *counts.get(project_id, (0, 0)), base_ids=base_ids)
 
 
 # 做什么：软删除计划，并一并软删除它的任务与学习单元
@@ -147,3 +158,65 @@ def load_project_titles(db_session: Session, owner_id: int, kind: int) -> dict[i
         )
     ).all()
     return {project_id: title for project_id, title in rows}
+
+
+# 做什么：按展示顺序构建仍可见的计划关联查询
+# 入参：当前用户编号
+# 返回：查询表达式；软删或不可见的库不会出现在结果中
+def _visible_project_bases(owner_id: int):
+    return (
+        select(PlanProjectBase.project_id, PlanProjectBase.knowledge_base_id)
+        .join(KnowledgeBase, KnowledgeBase.id == PlanProjectBase.knowledge_base_id)
+        .where(PlanProjectBase.owner_id == owner_id, owned_filter(KnowledgeBase, owner_id))
+        .order_by(PlanProjectBase.sort_order, PlanProjectBase.id)
+    )
+
+
+# 做什么：读取一个计划仍有效的关联库
+# 入参：请求会话、用户编号和计划编号
+# 返回：按展示顺序的库编号；计划不可见抛 404/6003
+def list_project_bases(db_session: Session, owner_id: int, project_id: int) -> list[int]:
+    owned_project(db_session, owner_id, project_id)
+    statement = _visible_project_bases(owner_id).where(PlanProjectBase.project_id == project_id)
+    return [base_id for _, base_id in db_session.execute(statement)]
+
+
+# 做什么：批量读取当前用户各有效计划的关联库
+# 入参：请求会话和用户编号
+# 返回：计划编号到有序库编号列表的字典
+def load_project_bases(db_session: Session, owner_id: int) -> dict[int, list[int]]:
+    statement = (
+        _visible_project_bases(owner_id)
+        .join(PlanProject, PlanProject.id == PlanProjectBase.project_id)
+        .where(owned_filter(PlanProject, owner_id))
+    )
+    grouped: dict[int, list[int]] = {}
+    for project_id, base_id in db_session.execute(statement):
+        grouped.setdefault(project_id, []).append(base_id)
+    return grouped
+
+
+# 做什么：校验计划及关联库，再原子替换全部关联
+# 入参：读会话、用户编号、计划编号、库编号列表与独立写会话
+# 返回：去重保序后的编号；校验失败时原关联保留
+def replace_project_bases(
+    db_session: Session, owner_id: int, project_id: int, knowledge_base_ids: list[int], *, write_session: Session,
+) -> list[int]:
+    owned_project(db_session, owner_id, project_id)
+    base_ids = list(dict.fromkeys(knowledge_base_ids))
+    if len(base_ids) > PROJECT_BASE_LIMIT:
+        raise BusinessError(PROJECT_BASE_LIMIT_MESSAGE)
+    for base_id in base_ids:
+        require_owned_base(db_session, owner_id, base_id)
+    with write_session.begin():
+        # 锁住计划行，避免两个全量替换请求交错删除和插入。
+        owned_project(write_session, owner_id, project_id, lock=True)
+        write_session.execute(delete(PlanProjectBase).where(
+            PlanProjectBase.project_id == project_id, PlanProjectBase.owner_id == owner_id,
+        ))
+        links = [
+            PlanProjectBase(owner_id=owner_id, project_id=project_id, knowledge_base_id=base_id, sort_order=position)
+            for position, base_id in enumerate(base_ids)
+        ]
+        write_session.add_all(links)
+    return base_ids

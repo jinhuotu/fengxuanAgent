@@ -13,6 +13,7 @@ from app.core.chat import CHAT_STREAM_HEARTBEAT_SECONDS, MessageStatus
 from app.core.chat_errors import MODEL_EVENT_CODES, ModelUnavailableError, ModelTimeoutError, ModelProtocolError
 from app.core.config import get_settings
 from app.llm.client import ModelChunk, SUPPORTED_FINISH_REASONS, stream_model
+from app.llm.tokens import estimate_text_tokens
 from app.rag.context import ReferenceBundle, collect_references, compose_question
 from app.schemas.chat import PreparedTurn, TurnResult
 from app.services.chat_context import load_context_plan
@@ -20,6 +21,8 @@ from app.services.chat_budget import context_notice
 from app.services.chat_prewarm import PrewarmQueue, enqueue_prewarm
 from app.services.chat_history import SessionFactory
 from app.services.chat_turns import finish_turn, save_partial_answer, turn_is_active
+from app.services.plan_common import plan_today
+from app.services.plan_work_context import load_work_context
 from app.utils.sse import encode_event
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -172,17 +175,24 @@ async def timed_events(sessions: SessionFactory, turn: PreparedTurn, result: Tur
 # 入参：会话工厂、生成请求和可变结果
 # 返回：模型事件流，提前关闭也会清理上游请求
 async def model_events(sessions: SessionFactory, turn: PreparedTurn, result: TurnResult) -> AsyncIterator[str]:
+    work_context = await run_in_threadpool(load_work_context, sessions, turn.user_id, plan_today())
     bundle = ReferenceBundle(reason="no_selection")
     if turn.knowledge_base_id is not None:
-        bundle = await collect_references(sessions, turn.user_id, turn.knowledge_base_id, turn.content)
-    log_references(turn, bundle)
-    plan = await run_in_threadpool(load_context_plan, sessions, turn, bundle)
+        bundle = await collect_references(
+            sessions, turn.user_id, turn.knowledge_base_id, turn.content,
+            reserved_tokens=estimate_text_tokens(work_context),
+        )
+    if work_context:
+        plan = await run_in_threadpool(load_context_plan, sessions, turn, bundle, work_context)
+    else:
+        plan = await run_in_threadpool(load_context_plan, sessions, turn, bundle)
+    log_references(turn, bundle, len(plan.work_context))
     if plan.history_truncated:
         yield encode_event("context", context_notice(plan))
     if bundle.items:
         result.references = list(bundle.items)
         yield encode_event("references", {"items": bundle.items})
-    question = compose_question(bundle.block, turn.content, reason=bundle.reason)
+    question = compose_question(bundle.block, turn.content, reason=bundle.reason, work_context=plan.work_context)
     iterator = stream_model(plan.messages, question)
     events = pump_chunks(sessions, turn, iterator, result)
     try:
@@ -196,17 +206,17 @@ async def model_events(sessions: SessionFactory, turn: PreparedTurn, result: Tur
 
 
 # 做什么：记录单轮检索的统计与降级原因，不记录问题或资料
-# 入参：生成请求和引用结果
+# 入参：生成请求、引用结果和实际采用的背景字符数
 # 返回：无；超时和数据库异常用警告级别记录
-def log_references(turn: PreparedTurn, bundle: ReferenceBundle) -> None:
+def log_references(turn: PreparedTurn, bundle: ReferenceBundle, work_context_chars: int = 0) -> None:
     degraded = bundle.reason in ("timeout", "db_error")
     log_level = logging.WARNING if degraded else logging.INFO
     block_bytes = len(bundle.block.encode("utf-8"))
     logger.log(
         log_level, "知识库检索 | session_id=%s | knowledge_base_id=%s | hit_count=%s | kept_count=%s | "
-        "dropped=%s | block_bytes=%s | elapsed_ms=%.1f | degraded=%s | reason=%s",
+        "dropped=%s | block_bytes=%s | elapsed_ms=%.1f | degraded=%s | reason=%s | work_context_chars=%s",
         turn.session_id, turn.knowledge_base_id, bundle.hit_count, len(bundle.items),
-        bundle.dropped, block_bytes, bundle.elapsed_ms, degraded, bundle.reason,
+        bundle.dropped, block_bytes, bundle.elapsed_ms, degraded, bundle.reason, work_context_chars,
     )
 
 

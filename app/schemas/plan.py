@@ -5,6 +5,9 @@ from typing import Annotated
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from app.core.plan import (
+    ARTIFACT_CONTENT_LENGTH,
+    ARTIFACT_TITLE_LENGTH,
+    ArtifactFormat,
     DAILY_GAIN_LENGTH,
     DAILY_NOTE_LENGTH,
     GOAL_DESCRIPTION_LENGTH,
@@ -144,6 +147,8 @@ class ProjectItem(BaseModel):
     progress: int
     task_total: int
     task_done: int
+    knowledge_base_ids: list[int] = Field(default_factory=list)
+    knowledge_base_count: int = 0
 
 
 class ProjectListResponse(BaseModel):
@@ -260,3 +265,134 @@ class DailyTodayResponse(BaseModel):
 
 class DailyLogListResponse(BaseModel):
     items: list[DailyLogItem]
+
+
+class ProjectBasesUpdate(BaseModel):
+    """按展示顺序替换全部关联库。"""
+
+    knowledge_base_ids: list[int] = Field(default_factory=list, description="关联的知识库编号，按展示顺序")
+
+
+ARTIFACT_TITLE = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=ARTIFACT_TITLE_LENGTH)]
+ARTIFACT_CONTENT = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=ARTIFACT_CONTENT_LENGTH)
+]
+ARTIFACT_FORMAT = Annotated[int, Field(ge=ArtifactFormat.MARKDOWN, le=ArtifactFormat.TEXT)]
+
+
+class ArtifactCreate(BaseModel):
+    """手工新建成果。"""
+
+    title: ARTIFACT_TITLE
+    content: ARTIFACT_CONTENT
+    project_id: int | None = None
+    format: ARTIFACT_FORMAT = ArtifactFormat.MARKDOWN.value
+
+
+class ArtifactFromMessage(BaseModel):
+    """从已完成的助手回答创建成果。"""
+
+    session_id: int
+    message_id: int
+    title: ARTIFACT_TITLE | None = None
+    project_id: int | None = None
+
+
+class ArtifactUpdate(BaseModel):
+    """按提交字段修改成果，计划编号可清空。"""
+
+    title: ARTIFACT_TITLE | None = None
+    content: ARTIFACT_CONTENT | None = None
+    project_id: int | None = None
+    format: ARTIFACT_FORMAT | None = None
+
+
+class ArtifactSummary(BaseModel):
+    """用于成果列表的摘要。"""
+
+    id: int
+    title: str
+    project_id: int | None
+    project_title: str | None
+    source_kind: int
+    summary: str
+    created_at: datetime
+
+
+class ArtifactItem(ArtifactSummary):
+    """成果正文和溯源信息。"""
+
+    content: str
+    format: int
+    source_session_id: int | None
+    source_message_id: int | None
+    updated_at: datetime
+
+
+class ArtifactListResponse(BaseModel):
+    """分页成果列表。"""
+
+    items: list[ArtifactSummary]
+    total: int
+    page: int
+    page_size: int
+
+
+class OverviewTask(BaseModel):
+    """概览中的待办任务。"""
+
+    id: int
+    title: str
+    priority: int
+    status: int
+    due_date: date | None
+    project_title: str | None
+
+
+class OverviewProject(BaseModel):
+    """概览中的进行中计划。"""
+
+    id: int
+    title: str
+    progress: int
+    task_total: int
+    task_done: int
+    end_date: date | None
+
+
+class OverviewDocument(BaseModel):
+    """概览中的近期文档及处理状态。"""
+
+    id: int
+    title: str
+    knowledge_base_name: str
+    status: int
+    updated_at: datetime
+
+
+class OverviewArtifact(BaseModel):
+    """概览中的近期成果。"""
+
+    id: int
+    title: str
+    project_title: str | None
+    created_at: datetime
+
+
+class OverviewToday(BaseModel):
+    """今日任务总数与记录状态。"""
+
+    due_open: int
+    done: int
+    log_saved: bool
+
+
+class PlanOverview(BaseModel):
+    """工作台首页数据。"""
+
+    date: date
+    today: OverviewToday
+    tasks: list[OverviewTask]
+    projects: list[OverviewProject]
+    documents: list[OverviewDocument]
+    artifacts: list[OverviewArtifact]

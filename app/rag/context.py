@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.core.config import get_settings
 from app.core.knowledge import RAG_TOP_K
 from app.core.logging import get_logger
+from app.core.plan import WORK_CONTEXT_PREFIX, WORK_CONTEXT_SEPARATOR
 from app.llm import client as model_client
 from app.llm.tokens import effective_input_budget, estimate_request_tokens, estimate_text_tokens
 from app.rag import retrieval
@@ -77,14 +78,18 @@ def build_reference_block(
     return block, kept_items
 
 
-# 做什么：把参考资料或确实零命中的提示放在本轮用户问题之前
-# 入参：已拼好的资料块、原问题和可选的空资料原因
-# 返回：有资料或确认零命中时返回带边界的消息；其他情况返回原问题
-def compose_question(block_text: str, question: str, *, reason: ReferenceReason | None = None) -> str:
+# 做什么：按工作背景、参考资料、原问题的顺序拼成当前用户消息
+# 入参：资料块、原问题、可选的空资料原因与工作背景
+# 返回：带所需边界的消息；无资料提示且无背景时返回原问题
+def compose_question(
+    block_text: str, question: str, *, reason: ReferenceReason | None = None, work_context: str = "",
+) -> str:
     if block_text:
-        return f"{REFERENCE_PREFIX}{block_text}{QUESTION_PREFIX}{question}"
-    if reason == "empty":
-        return f"{EMPTY_REFERENCE_NOTICE}{QUESTION_PREFIX}{question}"
+        question = f"{REFERENCE_PREFIX}{block_text}{QUESTION_PREFIX}{question}"
+    elif reason == "empty":
+        question = f"{EMPTY_REFERENCE_NOTICE}{QUESTION_PREFIX}{question}"
+    if work_context:
+        return f"{WORK_CONTEXT_PREFIX}{work_context}{WORK_CONTEXT_SEPARATOR}{question}"
     return question
 
 
@@ -99,19 +104,21 @@ def _fetch_reference_hits(
 
 
 # 做什么：算出本轮资料块在总预算内最多还能占多少字节
-# 入参：原问题、资料块的配置上限
+# 入参：原问题、资料块的配置上限和工作背景正文占用
 # 返回：同时满足资料上限和请求总预算的非负字节数
-def _reference_budget(question: str, byte_budget: int) -> int:
+def _reference_budget(question: str, byte_budget: int, reserved_tokens: int = 0) -> int:
     base_tokens = estimate_request_tokens(model_client.SYSTEM_PROMPT, [], question)
     wrapper_bytes = estimate_text_tokens(REFERENCE_PREFIX + QUESTION_PREFIX)
-    return max(0, min(byte_budget, effective_input_budget() - base_tokens - wrapper_bytes))
+    if reserved_tokens:
+        wrapper_bytes += estimate_text_tokens(WORK_CONTEXT_PREFIX + WORK_CONTEXT_SEPARATOR)
+    return max(0, min(byte_budget, effective_input_budget() - base_tokens - wrapper_bytes - reserved_tokens))
 
 
 # 做什么：限时等待一次检索，返回资料块及安全的降级分类
-# 入参：会话工厂、当前用户编号、已选库编号和原问题
+# 入参：会话工厂、当前用户编号、已选库编号、原问题和工作背景正文占用
 # 返回：引用与统计；超时或检索异常时返回带分类的空引用
 async def collect_references(
-    sessions: sessionmaker[Session], owner_id: int, knowledge_base_id: int, question: str
+    sessions: sessionmaker[Session], owner_id: int, knowledge_base_id: int, question: str, *, reserved_tokens: int = 0,
 ) -> ReferenceBundle:
     settings = get_settings()
     started_at = monotonic()
@@ -125,7 +132,7 @@ async def collect_references(
         return ReferenceBundle(elapsed_ms=(monotonic() - started_at) * MILLISECONDS_PER_SECOND, reason="timeout")
     except Exception:
         return ReferenceBundle(elapsed_ms=(monotonic() - started_at) * MILLISECONDS_PER_SECOND, reason="db_error")
-    block_budget = _reference_budget(question, settings.chat_rag_token_budget)
+    block_budget = _reference_budget(question, settings.chat_rag_token_budget, reserved_tokens)
     block, kept_items = build_reference_block(result.hits, block_budget, knowledge_base_id=knowledge_base_id)
     reason = None
     # 有命中但预算放不下，或者向量故障后关键词也没命中，都不能说资料不存在。

@@ -113,13 +113,14 @@ def load_context(sessions: SessionFactory, turn: PreparedTurn) -> list[ContextMe
 
 
 # 做什么：每次请求根据系统提示词和当前问题重新计算最终历史
-# 入参：会话工厂、生成上下文和可选的当轮检索结果
+# 入参：会话工厂、生成上下文及可选的当轮检索结果和工作背景
 # 返回：完整请求计划及统计，基本输入超限时抛安全异常
 def load_context_plan(
     sessions: SessionFactory, turn: PreparedTurn, references: ReferenceBundle | None = None,
+    work_context: str = "",
 ) -> ContextPlan:
     candidates = load_context_candidates(sessions, turn)
-    plan = plan_context(candidates, model_client.SYSTEM_PROMPT, turn.content, references)
+    plan = plan_context(candidates, model_client.SYSTEM_PROMPT, turn.content, references, work_context)
     if references is not None and references.block:
         plan.reference_block = references.block
         plan.reference_bytes = estimate_text_tokens(references.block)

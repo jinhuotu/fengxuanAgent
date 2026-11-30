@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
+from app.api.v1.plan_artifacts import router as artifact_router
 from app.db.session import get_db
 from app.schemas.auth import UserInfo
 from app.schemas.plan import (
@@ -13,6 +14,7 @@ from app.schemas.plan import (
     GoalUpdate,
     KeyResultCreate,
     KeyResultUpdate,
+    ProjectBasesUpdate,
     ProjectCreate,
     ProjectUpdate,
     StudyItemCreate,
@@ -20,7 +22,8 @@ from app.schemas.plan import (
     TaskCreate,
     TaskUpdate,
 )
-from app.services import plan_daily, plan_goals, plan_projects, plan_study, plan_tasks
+from app.services import plan_daily, plan_goals, plan_overview, plan_projects, plan_study, plan_tasks
+from app.services.plan_common import plan_today
 from app.utils.response import success
 
 router = APIRouter(prefix="/plan", tags=["工作进度"])
@@ -313,3 +316,48 @@ def upsert_daily(
 ) -> dict:
     record = plan_daily.upsert_daily(db_session, current_user.id, log_date, payload)
     return success(record.model_dump(mode="json"))
+
+
+# 做什么：读取计划关联的资料库
+# 入参：计划编号、当前用户与读会话
+# 返回：有序关联库编号；计划不可见时返回 404/6003
+@router.get("/projects/{project_id}/bases", summary="计划关联的资料库")
+def list_project_bases(
+    project_id: int,
+    current_user: UserInfo = Depends(get_current_user),
+    db_session: Session = Depends(get_db),
+) -> dict:
+    base_ids = plan_projects.list_project_bases(db_session, current_user.id, project_id)
+    return success({"knowledge_base_ids": base_ids})
+
+
+# 做什么：全量替换计划的关联库
+# 入参：计划编号、请求体、当前用户及读写会话
+# 返回：新的有序关联库编号；归属或数量不合法时返回业务错误
+@router.put("/projects/{project_id}/bases", summary="替换计划关联的资料库")
+def replace_project_bases(
+    project_id: int,
+    payload: ProjectBasesUpdate,
+    current_user: UserInfo = Depends(get_current_user),
+    db_session: Session = Depends(get_db),
+    write_session: Session = Depends(get_db, use_cache=False),
+) -> dict:
+    base_ids = plan_projects.replace_project_bases(
+        db_session, current_user.id, project_id, payload.knowledge_base_ids, write_session=write_session,
+    )
+    return success({"knowledge_base_ids": base_ids})
+
+
+# 做什么：读取本人工作台概览
+# 入参：当前用户与读会话
+# 返回：东八区当天计数与近期列表
+@router.get("/overview", summary="工作台总览")
+def get_overview(
+    current_user: UserInfo = Depends(get_current_user),
+    db_session: Session = Depends(get_db),
+) -> dict:
+    overview = plan_overview.build_overview(db_session, current_user.id, plan_today())
+    return success(overview.model_dump(mode="json"))
+
+
+router.include_router(artifact_router)
