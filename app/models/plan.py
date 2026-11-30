@@ -3,10 +3,13 @@ from datetime import date, datetime
 from decimal import Decimal
 
 from sqlalchemy import BigInteger, Date, DateTime, Index, Integer, Numeric, String, Text, UniqueConstraint, func
-from sqlalchemy.dialects.mysql import TINYINT
+from sqlalchemy.dialects.mysql import MEDIUMTEXT, TINYINT
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.plan import (
+    ARTIFACT_TITLE_LENGTH,
+    ArtifactFormat,
+    ArtifactSource,
     DAILY_GAIN_LENGTH,
     GOAL_DESCRIPTION_LENGTH,
     GOAL_PERIOD_LABEL_LENGTH,
@@ -193,3 +196,58 @@ class PlanDailyLog(Base):
     )
     is_deleted: Mapped[int] = mapped_column(FLAG_TYPE, default=IS_NOT_DELETED,
                                             server_default=str(IS_NOT_DELETED), comment="软删除标记，零正常")
+
+
+class PlanProjectBase(Base):
+    """计划与知识库关联，全量替换时物理删除。软删除会让重新绑定撞上唯一约束。"""
+
+    __tablename__ = "plan_project_bases"
+    __table_args__ = (
+        UniqueConstraint("project_id", "knowledge_base_id", name="uk_plan_project_bases"),
+        Index("idx_plan_project_bases_owner", "owner_id", "project_id", "sort_order", "id"),
+        {"comment": "计划与知识库的关联：一个计划可以挂多个库"},
+    )
+
+    id: Mapped[int] = mapped_column(IDENTIFIER_TYPE, primary_key=True, autoincrement=True, comment="关联编号，自增")
+    owner_id: Mapped[int] = mapped_column(BigInteger, comment=OWNER_COMMENT)
+    project_id: Mapped[int] = mapped_column(BigInteger, comment="所属计划编号")
+    knowledge_base_id: Mapped[int] = mapped_column(BigInteger, comment="关联的知识库编号")
+    sort_order: Mapped[int] = mapped_column(Integer, default=0, server_default="0", comment="同一计划内的展示顺序")
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), comment="创建时间，东八区")
+
+
+class PlanArtifact(Base):
+    """保存可复用的用户成果和来源编号。"""
+
+    __tablename__ = "plan_artifacts"
+    __table_args__ = (
+        Index("idx_plan_artifacts_owner", "owner_id", "is_deleted", "project_id", "id"),
+        Index("idx_plan_artifacts_recent", "owner_id", "is_deleted", "created_at"),
+        {"comment": "成果：可复用的交付物，来源可以是对话或手工"},
+    )
+
+    id: Mapped[int] = mapped_column(IDENTIFIER_TYPE, primary_key=True, autoincrement=True, comment="成果编号，自增")
+    owner_id: Mapped[int] = mapped_column(BigInteger, comment=OWNER_COMMENT)
+    project_id: Mapped[int | None] = mapped_column(BigInteger, comment="所属计划编号，为空表示未归类")
+    title: Mapped[str] = mapped_column(String(ARTIFACT_TITLE_LENGTH), comment="成果标题")
+    # 新手注意：MEDIUMTEXT 像更大的储物格，能装下五万字即使每个字占多个字节。
+    content: Mapped[str] = mapped_column(
+        Text().with_variant(MEDIUMTEXT, "mysql"), comment="成果正文，Markdown 或纯文本"
+    )
+    format: Mapped[int] = mapped_column(
+        FLAG_TYPE, default=ArtifactFormat.MARKDOWN, server_default=str(ArtifactFormat.MARKDOWN.value),
+        comment="格式：一 Markdown，二 纯文本",
+    )
+    source_kind: Mapped[int] = mapped_column(
+        FLAG_TYPE, default=ArtifactSource.MANUAL, server_default=str(ArtifactSource.MANUAL.value),
+        comment="来源：一 对话，二 手工新建",
+    )
+    source_session_id: Mapped[int | None] = mapped_column(BigInteger, comment="来源会话编号，仅作溯源")
+    source_message_id: Mapped[int | None] = mapped_column(BigInteger, comment="来源消息编号，仅作溯源")
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), comment="创建时间，东八区")
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now(), comment="更新时间，东八区"
+    )
+    is_deleted: Mapped[int] = mapped_column(
+        FLAG_TYPE, default=IS_NOT_DELETED, server_default=str(IS_NOT_DELETED), comment="软删除标记，零正常"
+    )

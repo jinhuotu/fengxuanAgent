@@ -47,6 +47,7 @@ CODE_PLAN_PROJECT_NOT_FOUND = 6003
 CODE_PLAN_TASK_NOT_FOUND = 6004
 CODE_PLAN_STUDY_ITEM_NOT_FOUND = 6005
 CODE_PLAN_DATE_RANGE = 6006
+CODE_PLAN_ARTIFACT_NOT_FOUND = 6007
 CODE_INTERNAL_ERROR = 5000
 
 DEFAULT_HTTP_STATUS = 400
@@ -344,6 +345,14 @@ class PlanStudyItemNotFoundError(BusinessError):
 class PlanDateRangeError(BusinessError):
     code = CODE_PLAN_DATE_RANGE
     message = "结束日期不能早于开始日期"
+
+# 做什么：统一处理不存在、已删除或不属于当前用户的成果
+# 入参：无，使用公开错误文案
+# 返回：抛出后由全局处理器转成 404/6007
+class PlanArtifactNotFoundError(BusinessError):
+    code = CODE_PLAN_ARTIFACT_NOT_FOUND
+    http_status = 404
+    message = "成果不存在"
 
 
 # 做什么：把上面这些异常接住，转成统一响应结构
