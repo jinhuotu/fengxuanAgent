@@ -31,6 +31,8 @@ DEFAULT_LLM_MAX_OUTPUT_TOKENS = 2048  # 首版回答长度上限，不是模型�
 DEFAULT_KNOWLEDGE_OCR_LANGUAGES = "chi_sim+eng"  # 默认识别简体中文和英文
 DEFAULT_KNOWLEDGE_ASR_MODEL = "small"  # CPU 转写使用的本地模型别名
 DEFAULT_KNOWLEDGE_ASR_CACHE_DIR = ".cache/faster-whisper"  # 相对项目根的模型快照缓存
+DEFAULT_DOCUMENT_UPLOAD_DIR = "var/knowledge_uploads"
+DEFAULT_DOCUMENT_PARSE_CONCURRENCY = 2
 
 
 class Settings(BaseSettings):
@@ -120,6 +122,8 @@ class Settings(BaseSettings):
     knowledge_asr_model_dir: str | None = None  # 可直接指向已解包的本地权重目录
     knowledge_asr_model: str = Field(default=DEFAULT_KNOWLEDGE_ASR_MODEL, min_length=1)
     knowledge_asr_cache_dir: str = Field(default=DEFAULT_KNOWLEDGE_ASR_CACHE_DIR, min_length=1)
+    document_upload_dir: str = Field(default=DEFAULT_DOCUMENT_UPLOAD_DIR, min_length=1)
+    document_parse_concurrency: int = Field(default=DEFAULT_DOCUMENT_PARSE_CONCURRENCY, ge=1)
     document_video_receive_timeout_seconds: float = Field(default=DOCUMENT_VIDEO_RECEIVE_TIMEOUT_SECONDS, gt=0, allow_inf_nan=False)
     document_video_queue_timeout_seconds: float = Field(default=DOCUMENT_VIDEO_QUEUE_TIMEOUT_SECONDS, gt=0, allow_inf_nan=False)
     document_video_parse_timeout_seconds: float = Field(default=DOCUMENT_VIDEO_PARSE_TIMEOUT_SECONDS, gt=0, allow_inf_nan=False)

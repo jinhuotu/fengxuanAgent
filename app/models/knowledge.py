@@ -7,9 +7,11 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.knowledge import (
     CHUNK_HEADING_PATH_LENGTH,
+    DOCUMENT_FAILURE_REASON_LENGTH,
     DOCUMENT_FILE_NAME_LENGTH,
     DOCUMENT_TITLE_LENGTH,
     DocumentSource,
+    DocumentTaskKind,
     FileKind,
 )
 from app.db.base import Base
@@ -53,6 +55,7 @@ class KnowledgeDocument(Base):
     __tablename__ = "knowledge_documents"
     __table_args__ = (
         Index("idx_knowledge_documents_base_id", "knowledge_base_id", "is_deleted", "id"),
+        Index("idx_knowledge_documents_status_id", "status", "id"),
         {"comment": "知识库文档：保存原文与处理状态，后续切分与索引"},
     )
 
@@ -85,6 +88,15 @@ class KnowledgeDocument(Base):
         String(DOCUMENT_FILE_NAME_LENGTH), comment="原始文件名，粘贴文本为空"
     )
     file_size: Mapped[int | None] = mapped_column(Integer, comment="原始文件字节数，粘贴文本为空")
+    failure_reason: Mapped[str | None] = mapped_column(
+        String(DOCUMENT_FAILURE_REASON_LENGTH), comment="处理失败时展示给用户的原因，不含堆栈"
+    )
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime, comment="后台任务认领时间，东八区")
+    attempt_count: Mapped[int] = mapped_column(Integer, server_default="0", comment="本轮后台任务认领次数")
+    task_kind: Mapped[int] = mapped_column(
+        DELETION_TYPE, server_default=str(DocumentTaskKind.PARSE_FILE),
+        comment="任务类型：一解析文件，二重新切分，三重建索引",
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), comment="创建时间，东八区"
     )

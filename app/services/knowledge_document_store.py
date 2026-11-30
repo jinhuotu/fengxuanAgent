@@ -134,9 +134,9 @@ def save_document_chunks(
 def sync_vector_index_after_upload(
     db_session: Session, owner_id: int, knowledge_base_id: int, document_id: int,
 ) -> None:
-    if not vector_index.is_enabled():
-        return
     try:
+        if not vector_index.is_enabled():
+            return
         # 新手注意：只读查询也会自动开事务；不收尾的话，后续全文自检再开事务会报
         # "A transaction is already begun"，自检等于被静默跳过。这里用 with 保证查完即结束事务。
         with db_session.begin():

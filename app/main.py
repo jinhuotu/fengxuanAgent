@@ -30,6 +30,7 @@ from app.db.session import SessionLocal
 from app.db import session as database_session
 from app.services.chat_recovery import recovery_lifespan
 from app.services.chat_prewarm import prewarm_lifespan
+from app.services.document_tasks import worker_lifespan
 from app.services.media_health import inspect_media_health
 from app.utils.response import success
 
@@ -39,7 +40,7 @@ setup_logging(settings.app_env)
 logger = get_logger(__name__)
 
 
-# 做什么：记录启停并托管过期生成恢复任务
+# 做什么：记录启停并托管对话恢复、对话预热和文档后台任务
 # 入参：app 由 FastAPI 传入
 # 返回：异步上下文管理器
 # 恢复扫描在后台连接数据库，故障不阻塞启动，由 /health 继续报告数据库状态。
@@ -47,7 +48,11 @@ logger = get_logger(__name__)
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     logger.info("服务启动 | 环境=%s", settings.app_env)
     app.state.media_health = await to_thread.run_sync(inspect_media_health, settings)
-    async with recovery_lifespan(database_session.SessionLocal), prewarm_lifespan() as prewarm_queue:
+    async with (
+        recovery_lifespan(database_session.SessionLocal),
+        prewarm_lifespan() as prewarm_queue,
+        worker_lifespan(database_session.SessionLocal),
+    ):
         app.state.chat_prewarm_queue = prewarm_queue
         try:
             yield

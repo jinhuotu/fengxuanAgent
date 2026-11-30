@@ -39,6 +39,7 @@ CODE_KNOWLEDGE_UPLOAD_TIMEOUT = 4009
 CODE_KNOWLEDGE_MEDIA_UNAVAILABLE = 4010
 CODE_KNOWLEDGE_VIDEO_QUEUE_TIMEOUT = 4011
 CODE_KNOWLEDGE_VIDEO_RECEIVE_TIMEOUT = 4012
+CODE_KNOWLEDGE_DOCUMENT_RETRY = 4013
 CODE_PLAN_GOAL_NOT_FOUND = 6001
 CODE_PLAN_KEY_RESULT_NOT_FOUND = 6002
 CODE_PLAN_PROJECT_NOT_FOUND = 6003
@@ -271,6 +272,12 @@ class KnowledgeVideoQueueTimeoutError(BusinessError):
 class KnowledgeVideoReceiveTimeoutError(KnowledgeUploadTimeoutError):
     code = CODE_KNOWLEDGE_VIDEO_RECEIVE_TIMEOUT
     message = "视频接收超时，请检查网络或压缩视频后重试"
+
+
+class KnowledgeDocumentRetryError(BusinessError):
+    code = CODE_KNOWLEDGE_DOCUMENT_RETRY
+    http_status = 409
+    message = "只有处理失败的文档可以重试"
 
 
 # 做什么：统一处理不存在、已删除或不属于当前用户的目标

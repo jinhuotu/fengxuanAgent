@@ -27,3 +27,6 @@ Thumbs.db
 
 # 向量模型缓存：可从镜像重新下载
 .cache/
+
+# 知识库待处理原件和可重试原件
+/var/knowledge_uploads/
