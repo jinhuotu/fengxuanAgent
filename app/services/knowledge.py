@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import KnowledgeChunkNotFoundError, KnowledgeDocumentNotFoundError
 from app.core.knowledge import (
-    DISABLED_KIND_NOTES, ENABLED_FILE_KINDS, FILE_EXTENSION_KINDS, FILE_KIND_NAMES, SOFT_DELETED,
+    DISABLED_KIND_NOTES, ENABLED_FILE_KINDS, FILE_EXTENSION_KINDS, FILE_KIND_NAMES, SOFT_DELETED, DocumentStatus,
 )
 from app.core.logging import get_logger
 from app.models.chat import ChatSession
@@ -25,9 +25,11 @@ from app.schemas.knowledge import (
     KnowledgeDocumentDeleteResult,
     KnowledgeDocumentItem,
     KnowledgeDocumentListResponse,
+    KnowledgeDocumentTaskStatus,
     KnowledgeFileTypeItem,
 )
 from app.services import knowledge_document_store as document_store
+from app.services.document_tasks import enqueue
 from app.services.knowledge_document_store import (
     create_knowledge_document,  # noqa: F401  # 兼容原有调用方，实现已迁到 knowledge_document_store
     require_owned_base,
@@ -139,6 +141,36 @@ def _require_owned_document(
     if db_session.scalar(select(KnowledgeDocument.id).where(document_filter)) is None:
         raise KnowledgeDocumentNotFoundError()
     return document_filter
+
+
+# 做什么：查询仍然可见的文档任务状态
+# 入参：读取会话、本人编号、库编号和文档编号
+# 返回：供轮询的状态字段；库或文档不可见时抛 404/4002
+def get_knowledge_document_status(
+    db_session: Session, owner_id: int, knowledge_base_id: int, document_id: int,
+) -> KnowledgeDocumentTaskStatus:
+    statement = select(KnowledgeDocument.status, KnowledgeDocument.failure_reason, KnowledgeDocument.updated_at).join(
+        KnowledgeBase, KnowledgeBase.id == KnowledgeDocument.knowledge_base_id,
+    ).where(
+        _owned_documents_filter(owner_id, knowledge_base_id), KnowledgeDocument.id == document_id,
+        _owned_base_filter(owner_id, knowledge_base_id),
+    )
+    task = db_session.execute(statement).one_or_none()
+    if task is None:
+        raise KnowledgeDocumentNotFoundError()
+    return KnowledgeDocumentTaskStatus(
+        document_id=document_id, status=task.status, failure_reason=task.failure_reason, updated_at=task.updated_at,
+    )
+
+
+# 做什么：重新排队一条失败的本人文档
+# 入参：归属用户、知识库和文档编号
+# 返回：已提交的 PENDING 状态；不可见或不可重试时抛业务错误
+def retry_knowledge_document(owner_id: int, knowledge_base_id: int, document_id: int) -> KnowledgeDocumentTaskStatus:
+    queued_at = enqueue(document_id, owner_id=owner_id, base_id=knowledge_base_id)
+    return KnowledgeDocumentTaskStatus(
+        document_id=document_id, status=DocumentStatus.PENDING, failure_reason=None, updated_at=queued_at,
+    )
 
 
 # 做什么：限定切片归属、库编号和有效状态

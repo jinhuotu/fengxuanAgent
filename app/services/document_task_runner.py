@@ -1,5 +1,6 @@
 """在独立短事务间执行单条文档任务。"""
 from pathlib import Path
+from traceback import format_tb
 
 from anyio import fail_after, to_thread
 from sqlalchemy import select, update
@@ -127,7 +128,7 @@ def save_chunks(sessions: sessionmaker[Session], claim: DocumentClaim, drafts: l
 def run_index_checks(sessions: sessionmaker[Session], claim: DocumentClaim, drafts: list[ChunkDraft]) -> None:
     with sessions() as db_session:
         document_store.sync_vector_index_after_upload(db_session, claim.owner_id, claim.base_id, claim.document_id)
-        document_store.verify_search_index_after_upload(db_session, claim.owner_id, claim.base_id, drafts)
+        document_store.verify_search_index_after_upload(db_session, claim.owner_id, claim.base_id, drafts, claim.document_id)
 
 
 # 做什么：提交可检索或失败状态，并解除本轮认领
@@ -162,6 +163,8 @@ async def execute_task(sessions: sessionmaker[Session], claim: DocumentClaim) ->
         if ready and path is not None:
             await to_thread.run_sync(remove_upload, path, claim.document_id)
     except Exception as error:
-        logger.exception("文档后台任务执行失败 | document_id=%s | attempt_count=%s", claim.document_id, claim.attempt_count)
+        # 记录调用栈，避免数据库异常展开 SQL 参数里的原文和切片。
+        logger.error("文档后台任务执行失败 | document_id=%s | attempt_count=%s | error_type=%s\n%s",
+                     claim.document_id, claim.attempt_count, type(error).__name__, "".join(format_tb(error.__traceback__)))
         reason = error.message if isinstance(error, BusinessError) else KnowledgeUploadParseError.message
         await to_thread.run_sync(finish_task, sessions, claim, reason[:DOCUMENT_FAILURE_REASON_LENGTH])

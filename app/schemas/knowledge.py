@@ -77,6 +77,17 @@ class KnowledgeDocumentItem(BaseModel):
     created_at: datetime
 
 
+class KnowledgeFileUploadAccepted(KnowledgeDocumentItem):
+    document_id: int = Field(validation_alias="id")
+
+
+class KnowledgeDocumentTaskStatus(BaseModel):
+    document_id: int
+    status: DocumentStatus
+    failure_reason: str | None
+    updated_at: datetime
+
+
 class KnowledgeFileTypeItem(BaseModel):
     """可上传的文件类型；enabled 为假表示识别得出但解析通道还没打通。"""
 

@@ -231,11 +231,7 @@ uv run --no-sync uvicorn app.main:app --workers 2 --loop asyncio:ProactorEventLo
 
 部署可通过 `KNOWLEDGE_FFMPEG_DIR` 指定 `ffmpeg` 与 `ffprobe` 所在目录，通过 `KNOWLEDGE_TESSERACT_PATH` 指定可执行文件。`KNOWLEDGE_OCR_LANGUAGES` 默认 `chi_sim+eng`，中文包缺失且英文可用时降级至英文。`KNOWLEDGE_ASR_MODEL` 默认 `small`，`KNOWLEDGE_ASR_MODEL_DIR` 可指定已解包权重。`KNOWLEDGE_ASR_CACHE_DIR` 默认 `.cache/faster-whisper`，相对路径都按项目根目录解析。启动后访问 `/health/media` 查看本次检查的结果，工具、语言或模型缺失时返回 `503/4010`。补齐后重启服务，再核对状态。
 
-视频接收、等名额、解析分别使用 `DOCUMENT_VIDEO_RECEIVE_TIMEOUT_SECONDS`（300 秒）、`DOCUMENT_VIDEO_QUEUE_TIMEOUT_SECONDS`（600 秒）和 `DOCUMENT_VIDEO_PARSE_TIMEOUT_SECONDS`（900 秒）。文件头尚无法判定类型时沿用 30 秒保护，识别为视频后从请求开始计算接收预算。图片用 `DOCUMENT_IMAGE_OCR_TIMEOUT_SECONDS`（120 秒）约束 Tesseract，后端图片解析请求另外留 10 秒校验和收尾。把这些环境变量调高时，浏览器和反向代理也需要足够的等待时间。默认浏览器等待视频 31 分钟、图片 3 分钟。
-
-超时返回 `408/4012`（视频接收）、`503/4011`（视频排队）或 `408/4009`（解析，包括图片文字识别）。转写日志记录 `queued_ms`、`load_ms`、`transcribe_ms`、`screen_text_ms`、`scene_count`、`frame_count`、`ocr_text_frames`、`skipped_frames`、`app_pid` 和 `worker_pid`。`skipped_frames` 仅计 OCR 失败或超时，无字帧可从总帧数扣除文字帧和失败帧得到。
-
-视频暂不支持无音轨视频，返回 `422/4008`。视频画面 OCR 要求 Tesseract 和 `chi_sim` 就绪，缺失时返回 `503/4010`。单帧识别超时会终止对应子进程，单帧失败只计数并记录告警。整段画面无文字时保留语音并记录日志，语音和画面都没有文字时沿用空正文错误。画面在字幕窗内与语音合并，在字幕窗外使用画面时间单独切块。
+视频暂不支持无音轨视频。视频画面 OCR 要求 Tesseract 和 `chi_sim` 就绪。无音轨或引擎缺失会让后台任务失败，具体文案可从状态接口查看。单帧识别超时会终止对应子进程，单帧失败只计数并记录告警。整段画面无文字时保留语音并记录日志，语音和画面都没有文字时沿用空正文错误。画面在字幕窗内与语音合并，在字幕窗外使用画面时间单独切块。
 
 画面参数通过代码调整。合并跨度上限定在 `app/services/knowledge_video_timeline.py`，其余默认值在 `app/core/knowledge.py`。
 
@@ -251,6 +247,22 @@ uv run --no-sync uvicorn app.main:app --workers 2 --loop asyncio:ProactorEventLo
 | `DOCUMENT_VIDEO_SCREEN_BLOCK_GAP_SECONDS` | 60 秒 | 相邻取帧时间差须小于等于此值，允许每 60 秒采一次的静态画面合并 |
 | `DOCUMENT_VIDEO_SCREEN_BLOCK_MAX_SECONDS` | 300 秒 | 合并后单块最长跨度，超出另起一块 |
 | `DOCUMENT_VIDEO_SCREEN_SIMILARITY_THRESHOLD` | 0.9 | 字符序列相似度须严格超过此值才合并 |
+
+### 知识库后台文件任务
+
+部署前在目标库执行迁移 `6db8c1240ae3`（`uv run alembic upgrade head`）。`DOCUMENT_UPLOAD_DIR` 默认是项目根下的 `var/knowledge_uploads`，生产需使用持久、可写、仅应用访问的目录。同一应用的所有 Uvicorn worker 必须共享该目录。原件按 `<dir>/<owner_id>/<knowledge_base_id>/<uuid><suffix>` 存放，文件名可从文档编号反查。
+
+| 接口 | 成功响应 |
+|---|---|
+| `POST /knowledge-bases/{id}/documents/file` | 202，包含 `document_id` 和既有文档字段，状态为 PENDING |
+| `GET /knowledge-bases/{id}/documents/{document_id}/status` | 200，返回 `document_id`、`status`、`failure_reason` 和 `updated_at` |
+| `POST /knowledge-bases/{id}/documents/{document_id}/retry` | 202，将本人失败文档重新排队，沿用原编号。文档不可见返回 `404/4002`，状态不允许或原件缺失返回 `409/4013` |
+
+上传只等待接收与登记。视频接收预算 `DOCUMENT_VIDEO_RECEIVE_TIMEOUT_SECONDS` 默认 300 秒，视频接收超时返回 `408/4012`，接收尺寸和类型错误仍返回 413 和 415。后台的 `DOCUMENT_VIDEO_QUEUE_TIMEOUT_SECONDS` 默认 600 秒，限制 PENDING 等待认领。视频单任务解析预算 `DOCUMENT_VIDEO_PARSE_TIMEOUT_SECONDS` 默认 900 秒，包括认领后等待原有 ASR 串行名额的时间。视频通道内部沿用自己的 ASR 名额限制与超时。其他小文件接收和解析各为 30 秒，图片后台解析沿用 OCR 120 秒及 10 秒收尾预算。浏览器仍使用现有视频 31 分钟、图片 3 分钟的请求上限。
+
+状态按 PENDING → PARSING → CHUNKING → INDEXING → READY 提交，业务失败会保存 FAILED 和公开文案。`DOCUMENT_PARSE_CONCURRENCY` 默认每进程 2 个任务。认领超过 20 分钟的未完成任务在启动和周期扫描时恢复，已认领 3 次的过期任务标记失败。就绪后删除原件，失败保留供重试，启动时清理超过 24 小时且无活动文档引用的原件。
+
+后台认领日志的 `queued_ms` 表示数据库排队时间。视频转写日志继续记录 ASR 名额等待 `queued_ms`、`load_ms`、`transcribe_ms` 和 `screen_text_ms`，以及 `scene_count`、`frame_count`、`ocr_text_frames`、`skipped_frames`、`app_pid`、`worker_pid`。`skipped_frames` 仅计 OCR 失败或超时。
 
 ## 二之六、提交前自动检查
 

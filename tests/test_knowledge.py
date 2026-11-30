@@ -1,5 +1,6 @@
 """使用独立 SQLite 库验证个人知识库与文档接口。"""
 from collections.abc import Iterator
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 
@@ -8,6 +9,8 @@ from fastapi.testclient import TestClient
 from sqlalchemy import URL, create_engine, select
 from sqlalchemy.orm import sessionmaker
 
+from app import main as main_module
+from app.core.config import get_settings
 from app.core.knowledge import DocumentStatus
 from app.core.security import create_access_token, hash_password
 from app.db import session as database_session
@@ -45,16 +48,18 @@ def knowledge_sessions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Itera
                 User(id=OTHER_OWNER_ID, username="other_owner", password_hash=password_hash),
             ])
         monkeypatch.setattr(database_session, "SessionLocal", test_sessions)
+        monkeypatch.setattr(get_settings(), "document_upload_dir", str(tmp_path / "originals"))
         yield test_sessions
     finally:
         test_engine.dispose()
 
 
 # 做什么：通过真实路由和鉴权依赖向隔离数据库发请求
-# 入参：已替换会话工厂的隔离数据库夹具
+# 入参：隔离数据库；关闭自动消费，让用例明确使用 drain 推进任务
 # 返回：测试客户端；结束或异常时关闭客户端
 @pytest.fixture
-def knowledge_client(knowledge_sessions: sessionmaker) -> Iterator[TestClient]:
+def knowledge_client(knowledge_sessions: sessionmaker, monkeypatch) -> Iterator[TestClient]:
+    monkeypatch.setattr(main_module, "worker_lifespan", lambda _sessions: nullcontext())
     with TestClient(app) as client:
         yield client
 

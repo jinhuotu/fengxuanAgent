@@ -1,17 +1,40 @@
 """验证队列与解析各自的截止时间。"""
+from functools import partial
+
 import pytest
 from anyio import CapacityLimiter, run, sleep
 
 from app.core.config import get_settings
 from app.core.errors import BusinessError
-from app.services import knowledge_channel_video, knowledge_upload
+from app.core.knowledge import DocumentTaskKind, FileKind
+from app.services import document_task_runner, knowledge_channel_video, knowledge_upload
+from app.services.document_task_store import DocumentClaim, task_time
+from app.services.document_upload_files import remove_upload
+from app.services.knowledge_channel_common import ParsedFile
 from tests.test_knowledge_media_upload import CONTENT_TYPE, VIDEO_BYTES, VIDEO_END, VIDEO_START
+
+
+# 做什么：延迟发送 multipart 结束标记
+# 入参：发送第二块前的等待秒数
+# 返回：有合法文件头和完整正文的分段请求流
+async def video_upload_chunks(delay):
+    yield VIDEO_START + VIDEO_BYTES
+    await sleep(delay)
+    yield VIDEO_END
+
+
+# 做什么：模拟独立的转写耗时
+# 入参：等待秒数、原件路径和后缀
+# 返回：可辨识的解析完成结果
+async def slow_video_parser(delay, path, suffix):
+    await sleep(delay)
+    return ParsedFile("parsed", [])
 
 
 # 做什么：让视频接收和解析各自接近预算，合计超过任一单阶段预算
 # 入参：短预算、隔离文件流和受控解析耗时
 # 返回：无；从接收开始共享截止时间时上传失败
-def test_video_receive_and_parse_have_independent_budgets(monkeypatch) -> None:
+def test_video_receive_and_parse_have_independent_budgets(monkeypatch, tmp_path) -> None:
     single_phase_seconds = 0.35
     phase_work_seconds = 0.22
     settings = get_settings().model_copy(update={
@@ -19,24 +42,19 @@ def test_video_receive_and_parse_have_independent_budgets(monkeypatch) -> None:
         "document_video_parse_timeout_seconds": single_phase_seconds,
     })
     monkeypatch.setattr(knowledge_upload, "get_settings", lambda: settings)
+    monkeypatch.setattr(document_task_runner, "get_settings", lambda: settings)
+    monkeypatch.setattr(get_settings(), "document_upload_dir", str(tmp_path))
 
-    # 做什么：延迟发送 multipart 结束标记
-    # 入参：无，使用测试中的文件头和正文
-    # 返回：两段请求字节，接收阶段耗时可控
-    async def chunks():
-        yield VIDEO_START + VIDEO_BYTES
-        await sleep(phase_work_seconds)
-        yield VIDEO_END
-
-    # 做什么：模拟独立的转写耗时
-    # 入参：已完整接收的原件信息
-    # 返回：正常解析完成标记
-    async def parse(_upload_name, _path, _size):
-        await sleep(phase_work_seconds)
-        return "parsed"
-
-    monkeypatch.setattr(knowledge_upload, "parse_video_upload", parse)
-    assert run(knowledge_upload.prepare_file_upload, CONTENT_TYPE, chunks(), 1, 1) == "parsed"
+    monkeypatch.setattr(document_task_runner.channels, "parse_video_file", partial(slow_video_parser, phase_work_seconds))
+    chunks = video_upload_chunks(phase_work_seconds)
+    uploaded = run(knowledge_upload.prepare_file_upload, CONTENT_TYPE, chunks, 1, 1)
+    claim = DocumentClaim(1, 1, 1, DocumentTaskKind.PARSE_FILE, FileKind.VIDEO, "clip.mp4", 1, task_time(), 0)
+    original = uploaded.path.with_suffix(uploaded.name.suffix)
+    uploaded.path.replace(original)
+    try:
+        assert run(document_task_runner.parse_source, claim, original).text == "parsed"
+    finally:
+        remove_upload(original)
 
 
 # 做什么：让另一请求持有名额，确认等待超时不会进入视频解析

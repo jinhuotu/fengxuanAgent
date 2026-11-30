@@ -1,4 +1,6 @@
 """上传原件位置及过期文件清理。"""
+from collections.abc import Iterator
+from itertools import batched
 from pathlib import Path
 from time import time
 from uuid import UUID
@@ -7,13 +9,14 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import get_settings
-from app.core.knowledge import DOCUMENT_FILE_EXTENSIONS, DOCUMENT_ORPHAN_FILE_SECONDS, DocumentStatus
+from app.core.knowledge import DOCUMENT_FILE_EXTENSIONS, DOCUMENT_ORPHAN_FILE_SECONDS, DOCUMENT_TASK_SCAN_LIMIT, DocumentStatus
 from app.core.logging import get_logger
 from app.core.media_tools import project_path
 from app.models.knowledge import IS_NOT_DELETED, KnowledgeDocument
 
 logger = get_logger(__name__)
 UPLOAD_PART_SUFFIX = ".part"
+DOCUMENT_ID_MAX = (1 << 63) - 1
 
 
 # 做什么：定位持久上传目录，配置的相对路径以项目根为基准
@@ -51,30 +54,40 @@ def remove_upload(path: Path, document_id: int | None = None) -> None:
         logger.exception("上传原件清理失败 | document_id=%s", document_id)
 
 
-# 做什么：自文件路径反查是否还有未结束或可重试的文档引用
-# 入参：独立会话工厂和持久目录中的候选文件
-# 返回：仍然被引用时为 True；未提交的收件临时文件没有引用
-def upload_has_document(sessions: sessionmaker[Session], path: Path) -> bool:
+# 做什么：尝试从正式文件名反推出文档编号
+# 入参：候选文件路径
+# 返回：合法主键或 None，未登记的收件文件没有编号
+def upload_document_id(path: Path) -> int | None:
     try:
         document_id = UUID(path.stem).int
-        owner_id, base_id = int(path.parent.parent.name), int(path.parent.name)
     except ValueError:
-        return False
-    if not 0 < document_id < 1 << 63:
-        return False
+        return None
+    return document_id if 0 < document_id <= DOCUMENT_ID_MAX else None
+
+
+# 做什么：批量反查仍有未结束或可重试文档引用的原件
+# 入参：独立会话工厂和一批待确认的过期文件
+# 返回：仍在使用的完整路径集合
+def retained_upload_paths(sessions: sessionmaker[Session], paths: tuple[Path, ...]) -> set[Path | None]:
+    document_ids = {document_id for path in paths if (document_id := upload_document_id(path)) is not None}
+    if not document_ids:
+        return set()
     with sessions() as db_session:
-        file_name = db_session.scalar(select(KnowledgeDocument.file_name).where(
-            KnowledgeDocument.id == document_id, KnowledgeDocument.owner_id == owner_id,
-            KnowledgeDocument.knowledge_base_id == base_id, KnowledgeDocument.is_deleted == IS_NOT_DELETED,
+        documents = db_session.execute(select(
+            KnowledgeDocument.id, KnowledgeDocument.owner_id, KnowledgeDocument.knowledge_base_id,
+            KnowledgeDocument.file_name,
+        ).where(
+            KnowledgeDocument.id.in_(document_ids), KnowledgeDocument.is_deleted == IS_NOT_DELETED,
             KnowledgeDocument.status != DocumentStatus.READY,
         ))
-    return file_name is not None and path == document_source_path(document_id, owner_id, base_id, file_name)
+        return {document_source_path(document_id, owner_id, base_id, file_name)
+                for document_id, owner_id, base_id, file_name in documents}
 
 
-# 做什么：启动时清理已过保留期且无人引用的上传文件
-# 入参：独立数据库会话工厂
-# 返回：无；文件在检查前已被另一进程清理时继续处理
-def clean_orphan_uploads(sessions: sessionmaker[Session]) -> None:
+# 做什么：遍历超过保留时间的正式原件和未登记收件文件
+# 入参：无，使用配置目录及保留时限
+# 返回：候选路径迭代器；跳过链接和已被其他进程清理的文件
+def aged_uploads() -> Iterator[Path]:
     oldest = time() - DOCUMENT_ORPHAN_FILE_SECONDS
     for path in upload_root().glob("*/*/*"):
         if path.is_symlink() or path.parent.is_symlink() or path.parent.parent.is_symlink() or not path.is_file():
@@ -82,7 +95,17 @@ def clean_orphan_uploads(sessions: sessionmaker[Session]) -> None:
         if path.suffix not in DOCUMENT_FILE_EXTENSIONS and path.suffix != UPLOAD_PART_SUFFIX:
             continue
         try:
-            if path.stat().st_mtime < oldest and not upload_has_document(sessions, path):
-                remove_upload(path)
+            if path.stat().st_mtime < oldest:
+                yield path
         except FileNotFoundError:
             continue
+
+
+# 做什么：启动时分批检查并清理无人引用的过期上传文件
+# 入参：独立数据库会话工厂
+# 返回：无；同一批候选共用一次数据库查询
+def clean_orphan_uploads(sessions: sessionmaker[Session]) -> None:
+    for paths in batched(aged_uploads(), DOCUMENT_TASK_SCAN_LIMIT):
+        orphans = set(paths) - retained_upload_paths(sessions, paths)
+        for path in orphans:
+            remove_upload(path)

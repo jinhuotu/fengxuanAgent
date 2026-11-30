@@ -11,7 +11,7 @@ from app.core.config import get_settings
 from app.core.knowledge import DocumentStatus, FileKind
 from app.core.media_tools import FFMPEG, TESSERACT, inspect_ocr, resolve_media_tool
 from tests.test_knowledge import DOCUMENT_URL, document_bases, knowledge_client, knowledge_sessions, owner_headers
-from tests.test_knowledge_file_upload import FILE_URL
+from tests.test_knowledge_file_upload import FILE_URL, drain_uploaded_document
 from tests.test_knowledge_media_upload import assert_no_video_temporaries, upload_temp_dir
 
 pytestmark = pytest.mark.smoke
@@ -48,8 +48,7 @@ def test_tesseract_reads_uploaded_image(knowledge_client, owner_headers, documen
     assert {"chi_sim", "eng"} <= set(ocr.available_languages)
     assert knowledge_client.get("/health/media").status_code == 200
     response = knowledge_client.post(FILE_URL, files={"file": ("smoke.png", render_ocr_fixture())}, headers=owner_headers)
-    assert response.status_code == 200, response.json()
-    document = response.json()["data"]
+    document = drain_uploaded_document(knowledge_client, owner_headers, response)
     assert (document["status"], document["file_type"]) == (DocumentStatus.READY, FileKind.IMAGE)
     chunks = knowledge_client.get(f"{DOCUMENT_URL}/{document['id']}/chunks", headers=owner_headers).json()["data"]
     assert chunks["total"] == 1
@@ -84,8 +83,7 @@ def test_whisper_transcribes_uploaded_video(
     path = smoke_video_path(suffix, tmp_path)
     with path.open("rb") as video:
         response = knowledge_client.post(FILE_URL, files={"file": (path.name, video)}, headers=owner_headers)
-    assert response.status_code == 200, response.json()
-    document = response.json()["data"]
+    document = drain_uploaded_document(knowledge_client, owner_headers, response)
     assert (document["status"], document["file_type"]) == (DocumentStatus.READY, FileKind.VIDEO)
     chunks = knowledge_client.get(f"{DOCUMENT_URL}/{document['id']}/chunks", headers=owner_headers).json()["data"]
     first = chunks["items"][0]

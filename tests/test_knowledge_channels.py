@@ -17,6 +17,7 @@ from app.services.knowledge_probe import (
     sniff_file_kind,
 )
 from tests.test_knowledge import DOCUMENT_URL, document_bases, knowledge_client, knowledge_sessions, owner_headers
+from tests.test_knowledge_file_upload import drain_uploaded_document
 
 FILE_URL = f"{DOCUMENT_URL}/file"
 FILE_TYPES_URL = "/knowledge-bases/file-types"
@@ -178,8 +179,7 @@ def test_file_type_list_matches_capability(knowledge_client, owner_headers) -> N
 def test_upload_pptx_records_file_meta(knowledge_client, knowledge_sessions, owner_headers, document_bases) -> None:
     payload = pptx_file()
     uploaded = knowledge_client.post(FILE_URL, files={"file": ("季度汇报.pptx", payload)}, headers=owner_headers)
-    assert uploaded.status_code == 200, uploaded.json()
-    document = uploaded.json()["data"]
+    document = drain_uploaded_document(knowledge_client, owner_headers, uploaded)
     assert (document["source_type"], document["file_type"]) == (DocumentSource.FILE, FileKind.PPTX)
     assert (document["file_name"], document["file_size"]) == ("季度汇报.pptx", len(payload))
     assert document["status"] == DocumentStatus.READY

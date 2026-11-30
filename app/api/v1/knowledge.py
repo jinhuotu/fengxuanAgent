@@ -1,5 +1,5 @@
 """登录用户的知识库与文档接口。"""
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Request, Response, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
@@ -91,8 +91,11 @@ def create_knowledge_document(
 
 # 做什么：接收文件流并交给知识库上传服务
 # 入参：库编号、上传请求、已登录用户和独立写入会话
-# 返回：与纯文本上传一致的文档；归属或文件无效时返回业务错误
-@router.post("/{knowledge_base_id}/documents/file", summary="上传知识库文件", openapi_extra=FILE_UPLOAD_REQUEST)
+# 返回：202 和待处理文档；归属、类型或接收错误沿用原业务错误
+@router.post(
+    "/{knowledge_base_id}/documents/file", status_code=status.HTTP_202_ACCEPTED,
+    summary="上传知识库文件", openapi_extra=FILE_UPLOAD_REQUEST,
+)
 async def create_knowledge_document_from_file(
     knowledge_base_id: int,
     request: Request,
@@ -103,6 +106,33 @@ async def create_knowledge_document_from_file(
         db_session, current_user.id, knowledge_base_id, request.headers.get("content-type", ""), request.stream(),
     )
     return success(document.model_dump(mode="json"))
+
+
+# 做什么：查询本人文档当前已提交的任务状态
+# 入参：库和文档编号、响应头、已登录用户、请求级会话
+# 返回：统一响应；未登录为 401，文档不可见为 404/4002
+@router.get("/{knowledge_base_id}/documents/{document_id}/status", summary="查询知识库文档处理状态")
+def get_knowledge_document_status(
+    knowledge_base_id: int, document_id: int, response: Response,
+    current_user: UserInfo = Depends(get_current_user), db_session: Session = Depends(get_db),
+) -> dict:
+    task = knowledge_service.get_knowledge_document_status(db_session, current_user.id, knowledge_base_id, document_id)
+    response.headers["Cache-Control"] = "no-store"
+    return success(task.model_dump(mode="json"))
+
+
+# 做什么：重新排队本人处理失败的文档
+# 入参：库和文档编号及已登录用户
+# 返回：202 和待处理状态；未登录、文档不可见或不可重试时抛业务错误
+@router.post(
+    "/{knowledge_base_id}/documents/{document_id}/retry",
+    status_code=status.HTTP_202_ACCEPTED, summary="重试知识库文档任务",
+)
+def retry_knowledge_document(
+    knowledge_base_id: int, document_id: int, current_user: UserInfo = Depends(get_current_user),
+) -> dict:
+    task = knowledge_service.retry_knowledge_document(current_user.id, knowledge_base_id, document_id)
+    return success(task.model_dump(mode="json"))
 
 
 # 做什么：接收分页参数并返回指定知识库的文档列表

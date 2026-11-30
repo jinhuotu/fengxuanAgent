@@ -11,15 +11,16 @@ from anyio import run, sleep_forever
 from fastapi.testclient import TestClient
 from PIL import Image
 
+from app.core.config import get_settings
 from app.core.errors import KnowledgeUploadInvalidError, KnowledgeUploadParseError, KnowledgeUploadSizeError
 from app.core.knowledge import DOCUMENT_CONTENT_LENGTH, DocumentStatus, FileKind
 from app.core import media_tools
 from app.main import app
 from app.models.knowledge import KnowledgeDocument
-from app.services import knowledge_channel_image, knowledge_channel_video, knowledge_upload
+from app.services import document_tasks, knowledge_channel_image, knowledge_channel_video, knowledge_upload
 from app.services.knowledge_video_screen import VideoScreenText
 from tests.test_knowledge import DOCUMENT_URL, document_bases, knowledge_client, knowledge_sessions, owner_headers
-from tests.test_knowledge_file_upload import FILE_URL, assert_no_documents
+from tests.test_knowledge_file_upload import FILE_URL, assert_failed_upload, drain_uploaded_document
 
 VIDEO_BYTES = b"\x00\x00\x00\x18ftypisomexample"
 BOUNDARY = b"knowledge-test-boundary"
@@ -102,8 +103,7 @@ def test_image_upload_saves_paragraphs(
     monkeypatch.setattr(knowledge_channel_image, "recognize_text", lambda _image: "标题行\r\n下一行\r\n \r\n第二段\x0c")
     payload = image_bytes(image_format)
     response = knowledge_client.post(FILE_URL, files={"file": (filename, payload)}, headers=owner_headers)
-    assert response.status_code == 200, response.json()
-    document = response.json()["data"]
+    document = drain_uploaded_document(knowledge_client, owner_headers, response)
     assert (document["file_type"], document["file_name"], document["file_size"]) == (FileKind.IMAGE, filename, len(payload))
     assert_saved_chunks(
         knowledge_client, owner_headers, knowledge_sessions, document, "标题行\n下一行\n\n第二段", ["第1段", "第2段"],
@@ -112,14 +112,14 @@ def test_image_upload_saves_paragraphs(
 
 # 做什么：确认图片损坏、空 OCR 和未安装引擎都返回明确失败
 # 入参：隔离上传夹具和待测试的图片错误
-# 返回：无；错误被吃掉、文案改变或留下文档时断言失败
-@pytest.mark.parametrize(("failure", "status", "code", "message"), [
-    ("broken", 422, 4007, "图片无法解码，请检查文件是否损坏"),
-    ("empty", 422, 4008, "图片未识别到文字，请换更清晰的图片"),
-    ("missing", 503, 4010, "服务器 OCR 引擎或语言包未就绪，请运行媒体准备脚本并查看探测日志"),
+# 返回：无；失败原因或保留的原件不符合约定时断言失败
+@pytest.mark.parametrize(("failure", "message"), [
+    ("broken", "图片无法解码，请检查文件是否损坏"),
+    ("empty", "图片未识别到文字，请换更清晰的图片"),
+    ("missing", "服务器 OCR 引擎或语言包未就绪，请运行媒体准备脚本并查看探测日志"),
 ])
-def test_image_errors_leave_no_document(
-    knowledge_client, knowledge_sessions, owner_headers, document_bases, monkeypatch, failure, status, code, message,
+def test_image_errors_leave_retryable_documents(
+    knowledge_client, knowledge_sessions, owner_headers, document_bases, monkeypatch, failure, message,
 ) -> None:
     payload = image_bytes("PNG")
     if failure == "broken":
@@ -131,8 +131,7 @@ def test_image_errors_leave_no_document(
         monkeypatch.setattr(knowledge_channel_image, "inspect_ocr", lambda _path, _requested: ocr)
         monkeypatch.setattr(knowledge_channel_image, "run", missing_tesseract)
     response = knowledge_client.post(FILE_URL, files={"file": ("图片.png", payload)}, headers=owner_headers)
-    assert (response.status_code, response.json()["code"], response.json()["message"]) == (status, code, message)
-    assert_no_documents(knowledge_sessions)
+    assert_failed_upload(knowledge_client, owner_headers, knowledge_sessions, response, message)
 
 
 # 做什么：模拟系统找不到 Tesseract
@@ -188,6 +187,7 @@ def upload_temp_dir(tmp_path, monkeypatch) -> Path:
     directory = tmp_path / "upload"
     directory.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(directory))
+    monkeypatch.setattr(get_settings(), "document_upload_dir", str(directory / "originals"))
     return directory
 
 
@@ -197,7 +197,7 @@ def upload_temp_dir(tmp_path, monkeypatch) -> Path:
 def assert_no_video_temporaries(directory: Path) -> None:
     audio_prefix = knowledge_channel_video.AUDIO_TEMP_PREFIX
     audio_files = list(directory.glob(f"{audio_prefix}*"))
-    video_paths = directory.glob(f"{knowledge_upload.VIDEO_TEMP_PREFIX}*")
+    video_paths = directory.rglob(f"{knowledge_upload.VIDEO_TEMP_PREFIX}*")
     video_files = [path for path in video_paths if not path.name.startswith(audio_prefix)]
     assert not audio_files and not video_files, f"音轨残留={audio_files}，原视频残留={video_files}"
 
@@ -212,8 +212,7 @@ def test_video_upload_saves_timeline(
     monkeypatch.setattr(knowledge_channel_video, "load_video_model", lambda _model, _directory: FakeSpeechModel())
     monkeypatch.setattr(knowledge_channel_video.to_process, "run_sync", run_transcription_inline)
     response = knowledge_client.post(FILE_URL, files={"file": ("字幕.MP4", VIDEO_BYTES)}, headers=owner_headers)
-    assert response.status_code == 200, response.json()
-    document = response.json()["data"]
+    document = drain_uploaded_document(knowledge_client, owner_headers, response)
     assert (document["file_type"], document["file_name"], document["file_size"]) == (FileKind.VIDEO, "字幕.MP4", len(VIDEO_BYTES))
     assert_saved_chunks(
         knowledge_client, owner_headers, knowledge_sessions, document,
@@ -243,7 +242,7 @@ def test_video_stream_stops_at_size_limit(monkeypatch, upload_temp_dir) -> None:
 # 做什么：覆盖拆成单字节的 multipart 边界和像边界的合法二进制正文
 # 入参：实际的流式接收入口、假转写通道和隔离临时目录
 # 返回：无；字节被截断、改写或未清理时断言失败
-def test_split_multipart_preserves_video_bytes(monkeypatch, upload_temp_dir) -> None:
+def test_split_multipart_preserves_video_bytes(monkeypatch, upload_temp_dir, knowledge_sessions, document_bases) -> None:
     payload = VIDEO_BYTES + b"\r\n--" + BOUNDARY + b"--fake\xff\x00\r\n"
 
     # 做什么：把完整请求逐字节送给接收器
@@ -263,9 +262,13 @@ def test_split_multipart_preserves_video_bytes(monkeypatch, upload_temp_dir) -> 
     from app.services.knowledge_channel_registry import CHANNELS
 
     monkeypatch.setitem(CHANNELS, FileKind.VIDEO, parse_video_file)
-    uploaded = run(knowledge_upload.prepare_file_upload, CONTENT_TYPE, request_chunks(), 1, 1)
-    assert uploaded.file_size == len(payload)
-    assert uploaded.parsed.text == "流式上传"
+    with knowledge_sessions() as db_session:
+        uploaded = run(knowledge_upload.upload_knowledge_document, db_session, 1, 1, CONTENT_TYPE, request_chunks())
+    assert uploaded.file_size == len(payload) and uploaded.status == DocumentStatus.PENDING
+    assert run(document_tasks.drain) == 1
+    with knowledge_sessions() as db_session:
+        document = db_session.get(KnowledgeDocument, uploaded.id)
+        assert (document.status, document.raw_content) == (DocumentStatus.READY, "流式上传")
     assert_no_video_temporaries(upload_temp_dir)
 
 
@@ -310,13 +313,15 @@ def test_video_model_needs_local_tokenizer(tmp_path) -> None:
         knowledge_channel_video.load_video_model(str(tmp_path), str(tmp_path))
 
 
-# 做什么：让工作进程阶段抛错或等待取消，验证原件与音轨都被删除
+# 做什么：让工作进程抛错或取消，验证清理音轨且保留原件重试
 # 入参：隔离请求、临时目录和注入的错误类型
-# 返回：无；任一临时文件或数据库行残留时断言失败
-@pytest.mark.parametrize(("timeout", "status", "code"), [(False, 422, 4007), (True, 408, 4009)])
-def test_video_failure_cleans_upload_and_wav(
+# 返回：无；残留音轨、原件消失或失败状态错误时断言失败
+@pytest.mark.parametrize(("timeout", "message"), [
+    (False, "模拟转写失败"), (True, knowledge_channel_video.VIDEO_PARSE_TIMEOUT_MESSAGE),
+])
+def test_video_failure_removes_wav_and_keeps_source(
     knowledge_client, knowledge_sessions, owner_headers, document_bases,
-    upload_temp_dir, monkeypatch, timeout, status, code,
+    upload_temp_dir, monkeypatch, timeout, message,
 ) -> None:
     # 做什么：确认 WAV 已落盘，再模拟解析阶段抛错或超时
     # 入参：子进程入口、WAV 与转写设置
@@ -332,9 +337,8 @@ def test_video_failure_cleans_upload_and_wav(
     settings = knowledge_channel_video.get_settings()
     monkeypatch.setattr(settings, "document_video_parse_timeout_seconds", 0.15)
     response = knowledge_client.post(FILE_URL, files={"file": ("视频.mp4", VIDEO_BYTES)}, headers=owner_headers)
-    assert (response.status_code, response.json()["code"]) == (status, code)
+    assert_failed_upload(knowledge_client, owner_headers, knowledge_sessions, response, message)
     assert_no_video_temporaries(upload_temp_dir)
-    assert_no_documents(knowledge_sessions)
 
 
 # 做什么：验证无音轨的视频在抽音之前拒绝
@@ -352,16 +356,14 @@ def test_video_without_audio_is_rejected(
 
     monkeypatch.setattr(knowledge_channel_video, "run_media_command", video_only)
     response = knowledge_client.post(FILE_URL, files={"file": ("静音.mp4", VIDEO_BYTES)}, headers=owner_headers)
-    assert (response.status_code, response.json()["code"]) == (422, 4008)
-    assert response.json()["message"] == "视频没有音轨，无法转写"
+    assert_failed_upload(knowledge_client, owner_headers, knowledge_sessions, response, "视频没有音轨，无法转写")
     assert_no_video_temporaries(upload_temp_dir)
-    assert_no_documents(knowledge_sessions)
 
 
 # 做什么：让过长字幕在拼接时触发文件正文限制
 # 入参：隔离路由、假媒体处理与超长的转写结果
-# 返回：无；提示缺少拆分说明或留下文档时断言失败
-def test_video_text_limit_rejects_document(
+# 返回：无；失败原因未说明拆分或原件丢失时断言失败
+def test_video_text_limit_marks_document_failed(
     knowledge_client, knowledge_sessions, owner_headers, document_bases, monkeypatch,
 ) -> None:
     overlong_text = "长" * (DOCUMENT_CONTENT_LENGTH + 1)
@@ -370,6 +372,6 @@ def test_video_text_limit_rejects_document(
     monkeypatch.setattr(knowledge_channel_video.to_process, "run_sync", run_transcription_inline)
     monkeypatch.setattr("tests.test_knowledge_media_upload.SUBTITLES", [(2, 8, overlong_text)])
     response = knowledge_client.post(FILE_URL, files={"file": ("太长.mp4", VIDEO_BYTES)}, headers=owner_headers)
-    assert (response.status_code, response.json()["code"]) == (422, 4008)
-    assert response.json()["message"] == "视频转写正文不能超过 50000 字，请拆分后上传"
-    assert_no_documents(knowledge_sessions)
+    assert_failed_upload(
+        knowledge_client, owner_headers, knowledge_sessions, response, "视频转写正文不能超过 50000 字，请拆分后上传",
+    )

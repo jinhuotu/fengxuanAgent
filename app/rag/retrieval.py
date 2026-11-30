@@ -5,14 +5,14 @@ from http import HTTPStatus
 
 from httpx import TransportError
 from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
-from sqlalchemy import Float, Integer, Select, String, bindparam, literal_column, select, text, type_coerce
+from sqlalchemy import Float, Integer, Select, String, bindparam, literal_column, or_, select, text, type_coerce
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
-from app.core.knowledge import SEARCH_CANDIDATE_MIN
+from app.core.knowledge import SEARCH_CANDIDATE_MIN, DocumentStatus
 from app.core.logging import get_logger
-from app.models.knowledge import IS_NOT_DELETED, KnowledgeChunk
+from app.models.knowledge import IS_NOT_DELETED, KnowledgeChunk, KnowledgeDocument
 from app.rag import vector_index
 from app.rag.relevance import choose_probe, extract_probe_terms, select_relevant_hits
 
@@ -54,15 +54,32 @@ def build_search_statement(owner_id: int, knowledge_base_id: int, query: str, to
 
 
 # 做什么：执行全文查询并读取命中的行映射
-# 入参：数据库会话、归属用户编号、知识库编号、查询词、结果条数及可选候选上限
+# 入参：会话、归属、查询词与条数，后台自检可放行指定文档
 # 返回：带字段名的命中行，无命中返回空序列，数据库异常直接抛出
 def search_chunks(
     db_session: Session, owner_id: int, knowledge_base_id: int, query: str, top_k: int,
-    *, candidate_limit: int | None = None,
+    *, candidate_limit: int | None = None, indexing_document_id: int | None = None,
 ) -> Sequence[RowMapping]:
     row_limit = top_k if candidate_limit is None else candidate_limit
     statement = build_search_statement(owner_id, knowledge_base_id, query, row_limit)
+    statement = statement.where(_searchable_document(indexing_document_id))
     return db_session.execute(statement).mappings().all()
+
+
+# 做什么：确认切片所属文档已就绪，后台自检可以探测正在建立索引的指定文档
+# 入参：可选的自检文档编号
+# 返回：供全文检索和向量回表共用的 SQL 条件
+def _searchable_document(indexing_document_id: int | None = None):
+    searchable = KnowledgeDocument.status == DocumentStatus.READY
+    if indexing_document_id is not None:
+        searchable = or_(searchable,
+                         (KnowledgeDocument.id == indexing_document_id) & (KnowledgeDocument.status == DocumentStatus.INDEXING))
+    return select(KnowledgeDocument.id).where(
+        KnowledgeDocument.id == KnowledgeChunk.document_id,
+        KnowledgeDocument.owner_id == KnowledgeChunk.owner_id,
+        KnowledgeDocument.knowledge_base_id == KnowledgeChunk.knowledge_base_id,
+        KnowledgeDocument.is_deleted == IS_NOT_DELETED, searchable,
+    ).exists()
 
 
 # 做什么：按配置的候选上限计算本次多取的条数
@@ -115,6 +132,7 @@ def _chunk_rows_by_ids(
         KnowledgeChunk.knowledge_base_id == knowledge_base_id,
         KnowledgeChunk.owner_id == owner_id,
         KnowledgeChunk.is_deleted == IS_NOT_DELETED,
+        _searchable_document(),
     )).mappings().all()
     return {row["chunk_id"]: row for row in rows}
 

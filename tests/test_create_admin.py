@@ -4,9 +4,8 @@ from collections.abc import Iterator
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import URL, create_engine
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
 
 from app.db import session as database_session
 from app.db.base import Base
@@ -17,15 +16,13 @@ from app.models.rbac import Permission, Role, RolePermission, UserRole
 from scripts import create_admin as admin_script
 
 
-# 做什么：让初始化脚本和接口共用一个隔离的内存用户表。
-# 入参：monkeypatch 用来临时替换两处会话工厂。
+# 做什么：让初始化脚本和接口共用隔离文件库，后台任务使用自己的连接。
+# 入参：临时目录和用于替换两处会话工厂的 monkeypatch。
 # 返回：测试期间提供会话，结束或出错时释放连接。
 @pytest.fixture
-def isolated_user_sessions(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    # 新手注意：内存库像一块白板，脚本和请求要用同一块才能看到同一行。
-    test_engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
+def isolated_user_sessions(tmp_path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    database_url = URL.create("sqlite", database=str(tmp_path / "admin.sqlite3"))
+    test_engine = create_engine(database_url)
     try:
         Base.metadata.create_all(test_engine)
         test_sessions = sessionmaker(bind=test_engine, expire_on_commit=False)

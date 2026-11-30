@@ -8,7 +8,7 @@ from app.core.security import create_access_token
 from app.db import session as database_session
 from app.main import app
 from app.services import chat_stream
-from tests.chat_support import chat_sessions
+from tests.chat_support import file_chat_sessions as chat_sessions
 from tests.chat_support import new_turn
 from app.core.config import get_settings
 from app.core.chat import MessageStatus
@@ -17,7 +17,7 @@ from app.services.chat_turns import finish_turn, prepare_turn
 from tests.test_chat_stream import completed_model
 
 
-# 做什么：把真实接口的数据库替换成独立内存工厂
+# 做什么：把真实接口的数据库替换成文件库，让后台任务使用独立连接
 # 入参：隔离数据库和替换工具
 # 返回：真实 FastAPI 测试客户端，不访问生产数据库
 @pytest.fixture

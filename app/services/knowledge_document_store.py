@@ -15,7 +15,6 @@ from app.rag import retrieval, vector_index
 from app.rag.chunking import ChunkDraft, split_document
 from app.rag.index_maintenance import MYSQL_DIALECT, rebuild_fulltext_index
 from app.schemas.knowledge import KnowledgeDocumentCreate, KnowledgeDocumentItem
-from app.services.knowledge_channel_common import ParsedFile
 
 logger = get_logger(__name__)
 
@@ -48,21 +47,6 @@ def create_knowledge_document(
         title=payload.title, content=payload.content, drafts=None,
         source_type=DocumentSource.PASTE, file_kind=FileKind.TEXT,
         file_name=None, file_size=None,
-    )
-
-
-# 做什么：把通道解析好的文件按预切块入库，不再次切分
-# 入参：独立写入会话、用户编号、库编号、标题、解析结果和文件信息
-# 返回：文档公开字段；校验或写入失败时回滚并抛出异常
-def create_file_knowledge_document(
-    db_session: Session, owner_id: int, knowledge_base_id: int, *,
-    title: str, parsed: ParsedFile, file_kind: int, file_name: str, file_size: int,
-) -> KnowledgeDocumentItem:
-    return persist_document(
-        db_session, owner_id, knowledge_base_id,
-        title=title, content=parsed.text, drafts=parsed.drafts,
-        source_type=DocumentSource.FILE, file_kind=file_kind,
-        file_name=file_name, file_size=file_size,
     )
 
 
@@ -167,21 +151,28 @@ def delete_vector_index_vectors(*, document_id: int | None = None, knowledge_bas
 
 
 # 做什么：执行一次上传探针，并结束本次读取事务
-# 入参：会话、当前用户编号、库编号和探针词
+# 入参：会话、当前用户编号、库编号、探针词和可选的自检文档
 # 返回：命中条数；查询失败时回滚，由自检入口记录异常
 def count_index_probe_matches(
     db_session: Session, owner_id: int, knowledge_base_id: int, probe: str,
+    indexing_document_id: int | None = None,
 ) -> int:
     # 每轮重开读取事务，等待和重建期间不占用查询连接。
     with db_session.begin():
+        if indexing_document_id is not None:
+            return len(retrieval.search_chunks(
+                db_session, owner_id, knowledge_base_id, probe, INDEX_PROBE_TOP_K,
+                indexing_document_id=indexing_document_id,
+            ))
         return len(retrieval.search_chunks(db_session, owner_id, knowledge_base_id, probe, INDEX_PROBE_TOP_K))
 
 
 # 做什么：提交后检索首块正文，连续两次未命中时重建并复检一次
-# 入参：已提交的写会话、当前用户编号、库编号和刚保存的切片草稿
+# 入参：已提交的写会话、当前用户、库编号、切片草稿和可选自检文档
 # 返回：无；自检异常只记录日志，上传结果仍为就绪
 def verify_search_index_after_upload(
     db_session: Session, owner_id: int, knowledge_base_id: int, chunks: list[ChunkDraft],
+    indexing_document_id: int | None = None,
 ) -> None:
     try:
         if db_session.get_bind().dialect.name != MYSQL_DIALECT:
@@ -190,17 +181,17 @@ def verify_search_index_after_upload(
         if len(probe) < SEARCH_QUERY_MIN_CHARS:
             logger.info("上传索引自检探针词过短跳过 owner_id=%s knowledge_base_id=%s", owner_id, knowledge_base_id)
             return
-        matches = count_index_probe_matches(db_session, owner_id, knowledge_base_id, probe)
+        matches = count_index_probe_matches(db_session, owner_id, knowledge_base_id, probe, indexing_document_id)
         if not matches:
             sleep(INDEX_PROBE_RETRY_SECONDS)
-            matches = count_index_probe_matches(db_session, owner_id, knowledge_base_id, probe)
+            matches = count_index_probe_matches(db_session, owner_id, knowledge_base_id, probe, indexing_document_id)
         if not matches:
             rebuild_fulltext_index(db_session)
-            matches = count_index_probe_matches(db_session, owner_id, knowledge_base_id, probe)
+            matches = count_index_probe_matches(db_session, owner_id, knowledge_base_id, probe, indexing_document_id)
         if matches:
             logger.info("上传索引自检命中 owner_id=%s knowledge_base_id=%s 命中条数=%s", owner_id, knowledge_base_id, matches)
         else:
-            logger.error("文档已就绪但索引未命中，需人工重建 owner_id=%s knowledge_base_id=%s", owner_id, knowledge_base_id)
+            logger.warning("文档索引未命中，需人工重建 owner_id=%s knowledge_base_id=%s", owner_id, knowledge_base_id)
     except Exception as error:
         logger.warning("上传索引自检异常 owner_id=%s knowledge_base_id=%s error_type=%s",
                        owner_id, knowledge_base_id, type(error).__name__)
