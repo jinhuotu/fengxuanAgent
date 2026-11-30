@@ -1,4 +1,5 @@
 """按文件字节判断真实类型；扩展名只用来和结果对照，不作为依据。"""
+import codecs
 from io import BytesIO
 from zipfile import BadZipFile, ZipFile
 
@@ -92,19 +93,29 @@ def contains_office_macro(file_bytes: bytes) -> bool:
 # 返回：能用 UTF-8 或 GB18030 解码且控制字节很少时为真
 def looks_like_text(file_bytes: bytes) -> bool:
     sample = file_bytes[:TEXT_SAMPLE_BYTES]
-    if not sample:
-        return False
-    decoded = None
-    for encoding in TEXT_ENCODINGS:
-        try:
-            decoded = sample.decode(encoding)
-            break
-        except UnicodeDecodeError:
-            continue
-    if decoded is None:
+    if decode_text_sample(sample) is None:
         return False
     control_count = sum(1 for byte in sample if byte in CONTROL_BYTES)
     return control_count * 100 <= len(sample)
+
+
+# 做什么：解码文本采样，容忍末尾被切断的半个字符
+# 入参：最多 TEXT_SAMPLE_BYTES 字节的采样
+# 返回：解码后的文本；空采样、含非法字节或整段不是文本时返回空
+def decode_text_sample(sample: bytes) -> str | None:
+    if not sample:
+        return None
+    # 新手注意：采样按字节硬切，中文字符常被切成两半。用增量解码器且不结束输入，
+    # 末尾半个字符会被暂存而不是报错；中间的坏字节仍然报错，二进制文件照样被拒绝。
+    for encoding in TEXT_ENCODINGS:
+        try:
+            decoded = codecs.getincrementaldecoder(encoding)().decode(sample, final=False)
+        except UnicodeDecodeError:
+            continue
+        # 空结果说明整段都被当成"还没收完的半个字符"，不算可读文本
+        if decoded:
+            return decoded
+    return None
 
 
 # 做什么：把支持的后缀拼成一句提示

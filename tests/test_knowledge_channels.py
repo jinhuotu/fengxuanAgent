@@ -11,6 +11,7 @@ from app.core.errors import KnowledgeUploadTypeError
 from app.core.knowledge import DocumentSource, DocumentStatus, FileKind
 from app.services.knowledge_channel_registry import parse_file
 from app.services.knowledge_probe import (
+    TEXT_SAMPLE_BYTES,
     is_legacy_office,
     looks_like_text,
     require_supported_file,
@@ -102,6 +103,44 @@ def test_looks_like_text_accepts_newlines() -> None:
     assert looks_like_text("第一行\r\n第二行\n".encode("utf-8")) is True
     assert looks_like_text("中文纯文本".encode("gb18030")) is True
     assert looks_like_text(b"\xff\x00\x01") is False
+
+
+# 做什么：确认 4 KB 采样把汉字劈成两半时，大文件仍被认作文本
+# 入参：无
+# 返回：超过采样长度、截断正好落在多字节字符中间时被判为损坏文件则断言失败
+def test_looks_like_text_survives_truncated_multibyte() -> None:
+    paragraph = "工艺说明段落，淬火温度按 Ac3 以上三十到五十摄氏度控制。\n".encode("utf-8")
+    truncated_cases = 0
+    # 逐字节错开相位，至少有一个相位会让 4 KB 采样落在汉字中间
+    for prefix_length in range(3):
+        payload = b"a" * prefix_length + paragraph * 400
+        assert len(payload) > TEXT_SAMPLE_BYTES
+        if _sample_needs_trim(payload[:TEXT_SAMPLE_BYTES]):
+            truncated_cases += 1
+        assert looks_like_text(payload) is True
+    assert truncated_cases >= 1, "没有构造出截断在字符中间的样本，测试没覆盖到目标场景"
+
+
+# 做什么：确认容错解码不会放过真正带坏字节的二进制内容
+# 入参：无
+# 返回：中间含非法字节仍被判为文本时断言失败
+def test_looks_like_text_still_rejects_broken_bytes() -> None:
+    payload = b"normal text" + b"\xff\xfe" * 3000
+    assert len(payload) > TEXT_SAMPLE_BYTES
+    assert looks_like_text(payload) is False
+
+
+# 做什么：判断一段采样是否因为切在多字节字符中间而无法直接解码
+# 入参：待检查的采样字节
+# 返回：严格解码失败时为真
+def _sample_needs_trim(sample: bytes) -> bool:
+    for encoding in ("utf-8", "gb18030"):
+        try:
+            sample.decode(encoding)
+            return False
+        except UnicodeDecodeError:
+            continue
+    return True
 
 
 # 做什么：确认老版 Office 与宏文档都被拒绝，改后缀也绕不过
