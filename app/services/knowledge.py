@@ -31,6 +31,7 @@ from app.schemas.knowledge import (
 )
 from app.services import knowledge_document_store as document_store
 from app.services.document_tasks import enqueue
+from app.services.document_upload_files import remove_document_uploads
 from app.services.knowledge_document_store import (
     create_knowledge_document,  # noqa: F401  # 兼容原有调用方，实现已迁到 knowledge_document_store
     require_owned_base,
@@ -225,7 +226,8 @@ def delete_knowledge_base(db_session: Session, owner_id: int, knowledge_base_id:
         require_owned_base(db_session, owner_id, knowledge_base_id, lock=True)
         document_filter = _owned_documents_filter(owner_id, knowledge_base_id)
         # 更新前记下这批文档，避免把此前已删除的文档重新计入本次操作。
-        document_ids = db_session.scalars(select(KnowledgeDocument.id).where(document_filter)).all()
+        documents = db_session.execute(select(KnowledgeDocument.id, KnowledgeDocument.file_name).where(document_filter)).all()
+        document_ids = [document.id for document in documents]
         document_update = update(KnowledgeDocument).where(document_filter).values(is_deleted=SOFT_DELETED)
         deleted_documents = db_session.execute(document_update).rowcount
         chunk_update = update(KnowledgeChunk).where(
@@ -239,6 +241,7 @@ def delete_knowledge_base(db_session: Session, owner_id: int, knowledge_base_id:
             id=knowledge_base_id, deleted_documents=deleted_documents,
             deleted_chunks=deleted_chunks, cleared_sessions=cleared_sessions,
         )
+    remove_document_uploads(owner_id, knowledge_base_id, documents)
     document_store.delete_vector_index_vectors(knowledge_base_id=knowledge_base_id)
     document_store.verify_search_index_after_delete(db_session, owner_id, knowledge_base_id)
     return result
@@ -253,12 +256,14 @@ def delete_knowledge_document(
     with db_session.begin():
         require_owned_base(db_session, owner_id, knowledge_base_id, lock=True)
         document_filter = _require_owned_document(db_session, owner_id, knowledge_base_id, document_id)
+        file_name = db_session.scalar(select(KnowledgeDocument.file_name).where(document_filter))
         document_update = update(KnowledgeDocument).where(document_filter).values(is_deleted=SOFT_DELETED)
         db_session.execute(document_update)
         chunk_update = update(KnowledgeChunk).where(
             _owned_chunks_filter(owner_id, knowledge_base_id), KnowledgeChunk.document_id == document_id,
         ).values(is_deleted=SOFT_DELETED)
         result = KnowledgeDocumentDeleteResult(id=document_id, deleted_chunks=db_session.execute(chunk_update).rowcount)
+    remove_document_uploads(owner_id, knowledge_base_id, [(document_id, file_name)])
     document_store.delete_vector_index_vectors(document_id=document_id)
     document_store.verify_search_index_after_delete(db_session, owner_id, knowledge_base_id)
     return result

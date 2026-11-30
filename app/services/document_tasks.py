@@ -3,13 +3,14 @@ import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from functools import partial
+from time import monotonic
 
 from anyio import to_thread
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import get_settings
-from app.core.knowledge import DOCUMENT_TASK_POLL_SECONDS, DOCUMENT_TASK_SCAN_LIMIT
+from app.core.knowledge import DOCUMENT_ORPHAN_SCAN_SECONDS, DOCUMENT_TASK_POLL_SECONDS, DOCUMENT_TASK_SCAN_LIMIT
 from app.core.logging import get_logger
 from app.db import session as database_session
 from app.schemas.knowledge import KnowledgeDocumentTaskStatus
@@ -100,16 +101,30 @@ async def consume_tasks(sessions: sessionmaker[Session], video_only: bool) -> No
         await asyncio.sleep(DOCUMENT_TASK_POLL_SECONDS)
 
 
-# 做什么：即使执行名额已用满，也定期处理过期的任务行
+# 做什么：定期恢复过期任务，并按独立周期释放失效原件
 # 入参：独立会话工厂
 # 返回：持续到应用关闭，数据库暂时不可用时记录并重试
 async def maintain_tasks(sessions: sessionmaker[Session]) -> None:
+    next_upload_scan = monotonic() + DOCUMENT_ORPHAN_SCAN_SECONDS
     while True:
         await asyncio.sleep(DOCUMENT_TASK_POLL_SECONDS)
         try:
             await to_thread.run_sync(recover_tasks, sessions)
         except SQLAlchemyError:
             logger.exception("文档后台任务恢复扫描失败，下一轮重试")
+        if monotonic() >= next_upload_scan:
+            await scan_uploads(sessions)
+            next_upload_scan = monotonic() + DOCUMENT_ORPHAN_SCAN_SECONDS
+
+
+# 做什么：执行一次原件扫描，隔离可预期的磁盘和数据库故障
+# 入参：独立会话工厂
+# 返回：无；清理失败记日志，后续周期继续
+async def scan_uploads(sessions: sessionmaker[Session]) -> None:
+    try:
+        await to_thread.run_sync(clean_orphan_uploads, sessions)
+    except (OSError, SQLAlchemyError):
+        logger.exception("文档上传原件扫描失败")
 
 
 # 做什么：先恢复和清理，再启动进程内的消费者及状态维护
@@ -119,9 +134,9 @@ async def run_worker(sessions: sessionmaker[Session]) -> None:
     try:
         recovered = await to_thread.run_sync(recover_tasks, sessions)
         logger.info("文档任务启动扫描完成 | updated_documents=%s", recovered)
-        await to_thread.run_sync(clean_orphan_uploads, sessions)
-    except (OSError, SQLAlchemyError):
+    except SQLAlchemyError:
         logger.exception("文档任务启动扫描失败")
+    await scan_uploads(sessions)
     async with asyncio.TaskGroup() as group:
         group.create_task(maintain_tasks(sessions))
         for video_only in video_slots():

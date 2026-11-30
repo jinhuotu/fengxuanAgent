@@ -274,7 +274,9 @@ uv run --no-sync uvicorn app.main:app --workers 2 --loop asyncio:ProactorEventLo
 
 上传只等待接收与登记。视频接收预算 `DOCUMENT_VIDEO_RECEIVE_TIMEOUT_SECONDS` 默认 300 秒，视频接收超时返回 `408/4012`，接收尺寸和类型错误仍返回 413 和 415。后台的 `DOCUMENT_VIDEO_QUEUE_TIMEOUT_SECONDS` 默认 600 秒，限制 PENDING 等待认领，也保留为视频通道的 ASR 等待上限。视频在 ASR 有空位时才可认领，单任务外层预算为排队上限加解析上限，默认 1500 秒。拿到 ASR 名额后，`DOCUMENT_VIDEO_PARSE_TIMEOUT_SECONDS` 再独立计时，默认 900 秒。其他小文件接收和解析各为 30 秒，图片后台解析沿用 OCR 120 秒及 10 秒收尾预算。浏览器仍使用现有视频 31 分钟、图片 3 分钟的请求上限。
 
-状态按 PENDING → PARSING → CHUNKING → INDEXING → READY 提交，业务失败会保存 FAILED 和公开文案。`DOCUMENT_PARSE_CONCURRENCY` 默认且最少为每进程 2 个任务，其中 1 个专用于解析视频原件，其余处理其他文件及重切、重建任务。普通任务的认领过期时限为 20 分钟，视频至少覆盖两段预算加一个轮询周期。启动和周期扫描恢复过期任务，已认领 3 次的过期任务标记失败。就绪后删除原件，失败保留供重试，启动时清理超过 24 小时且无活动文档引用的原件。
+状态按 PENDING → PARSING → CHUNKING → INDEXING → READY 提交，业务失败会保存 FAILED 和公开文案。`DOCUMENT_PARSE_CONCURRENCY` 默认且最少为每进程 2 个任务，其中 1 个专用于解析视频原件，其余处理其他文件及重切、重建任务。普通任务的认领过期时限为 20 分钟，视频至少覆盖两段预算加一个轮询周期。启动和周期扫描恢复过期任务，已认领 3 次的过期任务标记失败。
+
+文档就绪后清理原件。删文档或删库提交后立即尝试删除对应原件，文件系统失败只记日志。FAILED 原件从文档 `updated_at` 起保留 7 天（`DOCUMENT_FAILED_UPLOAD_RETENTION_SECONDS`），到期后仍可用已有原文重切。原件清理在启动时及每小时执行（`DOCUMENT_ORPHAN_SCAN_SECONDS`）。无有效文档引用的普通孤儿文件须超过 24 小时才清理。
 
 后台认领日志的 `queued_ms` 表示数据库排队时间。视频转写日志继续记录 ASR 名额等待 `queued_ms`、`load_ms`、`transcribe_ms` 和 `screen_text_ms`，以及 `scene_count`、`frame_count`、`ocr_text_frames`、`skipped_frames`、`app_pid`、`worker_pid`。`skipped_frames` 仅计 OCR 失败或超时。
 
