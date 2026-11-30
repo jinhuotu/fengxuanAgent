@@ -2,7 +2,6 @@
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import datetime
 
 from anyio import to_thread
 from sqlalchemy.exc import SQLAlchemyError
@@ -12,6 +11,7 @@ from app.core.config import get_settings
 from app.core.knowledge import DOCUMENT_TASK_POLL_SECONDS, DOCUMENT_TASK_SCAN_LIMIT
 from app.core.logging import get_logger
 from app.db import session as database_session
+from app.schemas.knowledge import KnowledgeDocumentTaskStatus
 from app.services.document_task_runner import execute_task
 from app.services.document_task_store import claim_batch, recover_batch, retry_document
 from app.services.document_upload_files import clean_orphan_uploads
@@ -22,11 +22,11 @@ DOCUMENT_WORKER_NAME = "knowledge-document-worker"
 
 # 做什么：将已有失败文档重新放回持久队列
 # 入参：文档编号；可选的 HTTP 归属条件与隔离会话工厂
-# 返回：重新排队的提交时间；不存在或不能重试时抛业务错误
+# 返回：是否新入队及当前待处理状态；不存在或不能重试时抛业务错误
 def enqueue(
     document_id: int, *, owner_id: int | None = None, base_id: int | None = None,
     sessions: sessionmaker[Session] | None = None,
-) -> datetime:
+) -> tuple[bool, KnowledgeDocumentTaskStatus]:
     return retry_document(sessions or database_session.SessionLocal, document_id, owner_id, base_id)
 
 

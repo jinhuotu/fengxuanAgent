@@ -6,14 +6,18 @@ from sqlalchemy import and_, or_, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import get_settings
-from app.core.errors import KnowledgeDocumentNotFoundError, KnowledgeDocumentRetryError
+from app.core.errors import (
+    KnowledgeBaseNotFoundError, KnowledgeDocumentBusyError, KnowledgeDocumentNotFoundError, KnowledgeSourceGoneError,
+)
 from app.core.knowledge import (
     DOCUMENT_TASK_CLAIM_SECONDS, DOCUMENT_TASK_MAX_ATTEMPTS, DOCUMENT_TASK_SCAN_LIMIT,
     DocumentSource, DocumentStatus, DocumentTaskKind,
 )
-from app.models.knowledge import IS_NOT_DELETED, KnowledgeBase, KnowledgeDocument
+from app.models.knowledge import IS_NOT_DELETED, KnowledgeDocument
+from app.schemas.knowledge import KnowledgeDocumentTaskStatus
 from app.services.chat_history import current_chat_time
 from app.services.document_upload_files import document_source_path
+from app.services.knowledge_document_store import require_owned_base
 
 INTERRUPTED_REASON = "多次中断，请重新上传"
 QUEUE_TIMEOUT_REASON = "排队超时，请稍后重新上传"
@@ -151,30 +155,80 @@ def recover_batch(sessions: sessionmaker[Session]) -> int:
     return changed
 
 
-# 做什么：重新排队一条可重试的失败文档，并重开等待与中断次数预算
-# 入参：会话工厂、文档编号，以及 HTTP 调用时的本人和库编号
-# 返回：已提交的排队时间；文档不可见或不可重试时抛业务错误
-def retry_document(sessions: sessionmaker[Session], document_id: int, owner_id: int | None, base_id: int | None) -> datetime:
-    statement = select(KnowledgeDocument).join(KnowledgeBase, KnowledgeBase.id == KnowledgeDocument.knowledge_base_id).where(
-        KnowledgeDocument.id == document_id, KnowledgeDocument.is_deleted == IS_NOT_DELETED,
-        KnowledgeBase.is_deleted == IS_NOT_DELETED, KnowledgeBase.owner_id == KnowledgeDocument.owner_id,
+# 做什么：使用原状态快照原子入队，重开等待与认领次数预算
+# 入参：短事务、已校验的文档与任务类型
+# 返回：本次成功入队为 True，状态快照已变化为 False
+def queue_document(db_session: Session, document: KnowledgeDocument, task_kind: DocumentTaskKind) -> bool:
+    changed = db_session.execute(update(KnowledgeDocument).where(snapshot_filter(document)).values(
+        task_kind=task_kind, status=DocumentStatus.PENDING, failure_reason=None, claimed_at=None,
+        attempt_count=0, updated_at=task_time(),
+    ))
+    return changed.rowcount == 1
+
+
+# 做什么：选择失败文档重试时可以使用的来源
+# 入参：已校验可重试的文档
+# 返回：优先全量解析，或从已有原文切分；两者都缺失时抛 409/4014
+def retry_task_kind(document: KnowledgeDocument) -> DocumentTaskKind:
+    path = document_source_path(document.id, document.owner_id, document.knowledge_base_id, document.file_name)
+    if document.source_type == DocumentSource.FILE and path is not None and path.is_file():
+        return DocumentTaskKind.PARSE_FILE
+    if document.raw_content.strip():
+        return DocumentTaskKind.RECHUNK
+    raise KnowledgeSourceGoneError()
+
+
+# 做什么：把持久状态转成接口返回的任务快照
+# 入参：尚未离开事务的文档
+# 返回：可序列化的状态、失败原因和更新时间
+def retry_status(document: KnowledgeDocument) -> KnowledgeDocumentTaskStatus:
+    return KnowledgeDocumentTaskStatus(
+        document_id=document.id, status=document.status, failure_reason=document.failure_reason,
+        updated_at=document.updated_at,
     )
-    if owner_id is not None and base_id is not None:
-        statement = statement.where(KnowledgeDocument.owner_id == owner_id, KnowledgeDocument.knowledge_base_id == base_id)
-    now = task_time()
-    with sessions.begin() as db_session:
-        document = db_session.scalar(statement.with_for_update())
-        if document is None:
+
+
+# 做什么：按先库后文档的顺序锁定可见行，和编辑及删除使用相同锁顺序
+# 入参：短事务、文档编号和可选的请求归属
+# 返回：待判断是否重试的文档；不可见时统一为 404/4002
+def lock_retry_document(db_session: Session, document_id: int, owner_id: int | None, base_id: int | None) -> KnowledgeDocument:
+    visible = (KnowledgeDocument.id == document_id, KnowledgeDocument.is_deleted == IS_NOT_DELETED)
+    if owner_id is None or base_id is None:
+        scope = db_session.execute(select(KnowledgeDocument.owner_id, KnowledgeDocument.knowledge_base_id).where(*visible))
+        identity = scope.one_or_none()
+        if identity is None:
             raise KnowledgeDocumentNotFoundError()
+        owner_id, base_id = identity
+    try:
+        require_owned_base(db_session, owner_id, base_id, lock=True)
+    except KnowledgeBaseNotFoundError as error:
+        raise KnowledgeDocumentNotFoundError() from error
+    statement = select(KnowledgeDocument).where(
+        *visible, KnowledgeDocument.owner_id == owner_id, KnowledgeDocument.knowledge_base_id == base_id,
+    )
+    document = db_session.scalar(statement.with_for_update())
+    if document is None:
+        raise KnowledgeDocumentNotFoundError()
+    return document
+
+
+# 做什么：重排本人失败文档，或返回已排队任务的当前状态
+# 入参：会话工厂、文档编号及可选的 HTTP 归属条件
+# 返回：是否本次入队及已提交状态；不可见或不可重试时抛业务错误
+def retry_document(
+    sessions: sessionmaker[Session], document_id: int, owner_id: int | None, base_id: int | None,
+) -> tuple[bool, KnowledgeDocumentTaskStatus]:
+    with sessions.begin() as db_session:
+        document = lock_retry_document(db_session, document_id, owner_id, base_id)
+        if document.status == DocumentStatus.PENDING:
+            return False, retry_status(document)
         if document.status != DocumentStatus.FAILED:
-            raise KnowledgeDocumentRetryError()
-        if document.task_kind == DocumentTaskKind.PARSE_FILE:
-            path = document_source_path(document.id, document.owner_id, document.knowledge_base_id, document.file_name)
-            if document.source_type != DocumentSource.FILE or path is None or not path.is_file():
-                raise KnowledgeDocumentRetryError("原始文件已不存在，请重新上传")
-        updated = db_session.execute(update(KnowledgeDocument).where(snapshot_filter(document)).values(
-            status=DocumentStatus.PENDING, failure_reason=None, claimed_at=None, attempt_count=0, updated_at=now,
-        ))
-        if updated.rowcount != 1:
-            raise KnowledgeDocumentRetryError()
-    return now
+            raise KnowledgeDocumentBusyError()
+        task_kind = retry_task_kind(document)
+        accepted = queue_document(db_session, document, task_kind)
+        db_session.refresh(document)
+        if document.is_deleted != IS_NOT_DELETED:
+            raise KnowledgeDocumentNotFoundError()
+        if document.status != DocumentStatus.PENDING:
+            raise KnowledgeDocumentBusyError()
+        return accepted, retry_status(document)

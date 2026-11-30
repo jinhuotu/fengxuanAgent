@@ -21,10 +21,10 @@ logger = get_logger(__name__)
 
 # 做什么：确认知识库属于当前用户且未删除
 # 入参：数据库会话、用户编号、库编号和是否加行锁
-# 返回：无；不存在或不可见时抛 404/4001
+# 返回：可见的知识库行；不存在或不可见时抛 404/4001
 def require_owned_base(
     db_session: Session, owner_id: int, knowledge_base_id: int, lock: bool = False,
-) -> None:
+) -> KnowledgeBase:
     statement = select(KnowledgeBase).where(
         KnowledgeBase.id == knowledge_base_id,
         KnowledgeBase.owner_id == owner_id,
@@ -32,8 +32,10 @@ def require_owned_base(
     )
     if lock:
         statement = statement.with_for_update()
-    if db_session.scalar(statement) is None:
+    knowledge_base = db_session.scalar(statement)
+    if knowledge_base is None:
         raise KnowledgeBaseNotFoundError()
+    return knowledge_base
 
 
 # 做什么：把一份粘贴文本按通用规则切分后入库

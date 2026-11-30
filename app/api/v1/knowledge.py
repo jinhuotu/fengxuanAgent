@@ -8,10 +8,13 @@ from app.schemas.auth import UserInfo
 from app.schemas.knowledge import (
     KnowledgeBaseCreate,
     KnowledgeBaseListQuery,
+    KnowledgeBaseUpdate,
     KnowledgeChunkSearchRequest,
     KnowledgeDocumentCreate,
+    KnowledgeDocumentUpdate,
 )
 from app.services import knowledge as knowledge_service
+from app.services.knowledge_document_edits import update_document_title
 from app.services.knowledge_upload import upload_knowledge_document
 from app.utils.response import success
 
@@ -49,6 +52,19 @@ def create_knowledge_base(
 ) -> dict:
     knowledge_base = knowledge_service.create_knowledge_base(db_session, current_user.id, payload)
     return success(knowledge_base.model_dump(mode="json"))
+
+
+# 做什么：编辑本人知识库元数据
+# 入参：库编号、经校验的补丁、当前用户和独立写入会话
+# 返回：完整知识库公开条目；不可见或参数不合法时返回对应错误
+@router.patch("/{knowledge_base_id}", summary="编辑本人知识库")
+def patch_knowledge_base(
+    knowledge_base_id: int, payload: KnowledgeBaseUpdate,
+    current_user: UserInfo = Depends(get_current_user),
+    db_session: Session = Depends(get_db, use_cache=False),
+) -> dict:
+    item = knowledge_service.update_knowledge_base(db_session, current_user.id, knowledge_base_id, payload)
+    return success(item.model_dump(mode="json"))
 
 
 # 做什么：接收分页参数并返回当前用户的知识库
@@ -121,17 +137,33 @@ def get_knowledge_document_status(
     return success(task.model_dump(mode="json"))
 
 
-# 做什么：重新排队本人处理失败的文档
-# 入参：库和文档编号及已登录用户
-# 返回：202 和待处理状态；未登录、文档不可见或不可重试时抛业务错误
+# 做什么：编辑本人文档标题
+# 入参：库和文档编号、标题、当前用户和独立写入会话
+# 返回：文档公开条目；处理中返回 409/4013
+@router.patch("/{knowledge_base_id}/documents/{document_id}", summary="修改本人文档标题")
+def patch_knowledge_document(
+    knowledge_base_id: int, document_id: int, payload: KnowledgeDocumentUpdate,
+    current_user: UserInfo = Depends(get_current_user),
+    db_session: Session = Depends(get_db, use_cache=False),
+) -> dict:
+    item = update_document_title(db_session, current_user.id, knowledge_base_id, document_id, payload.title)
+    return success(item.model_dump(mode="json"))
+
+
+# 做什么：重新排队本人失败的文档或报告其已有排队状态
+# 入参：库和文档编号、响应及已登录用户
+# 返回：新入队为 202，已排队为 200；不可见或不可重试时抛业务错误
 @router.post(
     "/{knowledge_base_id}/documents/{document_id}/retry",
     status_code=status.HTTP_202_ACCEPTED, summary="重试知识库文档任务",
+    responses={status.HTTP_200_OK: {"description": "文档已在队列中"}},
 )
 def retry_knowledge_document(
-    knowledge_base_id: int, document_id: int, current_user: UserInfo = Depends(get_current_user),
+    knowledge_base_id: int, document_id: int, response: Response,
+    current_user: UserInfo = Depends(get_current_user),
 ) -> dict:
-    task = knowledge_service.retry_knowledge_document(current_user.id, knowledge_base_id, document_id)
+    accepted, task = knowledge_service.retry_knowledge_document(current_user.id, knowledge_base_id, document_id)
+    response.status_code = status.HTTP_202_ACCEPTED if accepted else status.HTTP_200_OK
     return success(task.model_dump(mode="json"))
 
 

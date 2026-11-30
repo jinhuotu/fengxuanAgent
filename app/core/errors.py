@@ -39,7 +39,8 @@ CODE_KNOWLEDGE_UPLOAD_TIMEOUT = 4009
 CODE_KNOWLEDGE_MEDIA_UNAVAILABLE = 4010
 CODE_KNOWLEDGE_VIDEO_QUEUE_TIMEOUT = 4011
 CODE_KNOWLEDGE_VIDEO_RECEIVE_TIMEOUT = 4012
-CODE_KNOWLEDGE_DOCUMENT_RETRY = 4013
+CODE_KNOWLEDGE_DOCUMENT_BUSY = 4013
+CODE_KNOWLEDGE_SOURCE_GONE = 4014
 CODE_PLAN_GOAL_NOT_FOUND = 6001
 CODE_PLAN_KEY_RESULT_NOT_FOUND = 6002
 CODE_PLAN_PROJECT_NOT_FOUND = 6003
@@ -274,10 +275,22 @@ class KnowledgeVideoReceiveTimeoutError(KnowledgeUploadTimeoutError):
     message = "视频接收超时，请检查网络或压缩视频后重试"
 
 
-class KnowledgeDocumentRetryError(BusinessError):
-    code = CODE_KNOWLEDGE_DOCUMENT_RETRY
+# 做什么：报告文档当前状态不允许编辑或重试
+# 入参：可选的操作提示，默认使用重试文案
+# 返回：抛出后由全局处理器转成 409/4013
+class KnowledgeDocumentBusyError(BusinessError):
+    code = CODE_KNOWLEDGE_DOCUMENT_BUSY
     http_status = 409
-    message = "只有处理失败的文档可以重试"
+    message = "文档正在处理中，请稍后再试"
+
+
+# 做什么：提示原件和可用于重切的原文都不可用
+# 入参：无，使用固定的重新上传提示
+# 返回：抛出后由全局处理器转成 409/4014
+class KnowledgeSourceGoneError(BusinessError):
+    code = CODE_KNOWLEDGE_SOURCE_GONE
+    http_status = 409
+    message = "原文件已清理，请重新上传"
 
 
 # 做什么：统一处理不存在、已删除或不属于当前用户的目标

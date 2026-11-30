@@ -1,8 +1,8 @@
 """个人知识库的请求、公开字段、分页和检索结果。"""
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Self
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from app.core.knowledge import (
     DOCUMENT_CONTENT_LENGTH,
@@ -39,6 +39,28 @@ class KnowledgeBaseListQuery(BaseModel):
     )
 
 
+class KnowledgeBaseUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_KNOWLEDGE_BASE_NAME_LENGTH)
+    ] | None = None
+    description: Annotated[
+        str, StringConstraints(strip_whitespace=True, max_length=MAX_KNOWLEDGE_BASE_DESCRIPTION_LENGTH)
+    ] | None = None
+
+    # 做什么：拒绝空补丁以及显式的空名称
+    # 入参：已校验字段各自格式的补丁
+    # 返回：有效补丁；缺少要修改的字段或名称为空时触发 422
+    @model_validator(mode="after")
+    def require_changes(self) -> Self:
+        if not self.model_fields_set:
+            raise ValueError("至少提供名称或说明")
+        if "name" in self.model_fields_set and self.name is None:
+            raise ValueError("知识库名称不能为空")
+        return self
+
+
 class KnowledgeBaseItem(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -61,6 +83,12 @@ class KnowledgeDocumentCreate(BaseModel):
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=DOCUMENT_TITLE_LENGTH)
     ] = Field(description="文档标题")
     content: str = Field(min_length=1, max_length=DOCUMENT_CONTENT_LENGTH, description="纯文本原文")
+
+
+class KnowledgeDocumentUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=DOCUMENT_TITLE_LENGTH)]
 
 
 class KnowledgeDocumentItem(BaseModel):

@@ -12,7 +12,7 @@ from sqlalchemy import URL, create_engine, select
 from sqlalchemy.orm import sessionmaker
 
 from app.core.config import get_settings
-from app.core.errors import KnowledgeDocumentRetryError, KnowledgeUploadContentError
+from app.core.errors import KnowledgeDocumentBusyError, KnowledgeUploadContentError
 from app.core.knowledge import (
     DOCUMENT_FAILURE_REASON_LENGTH, DOCUMENT_ORPHAN_FILE_SECONDS, DOCUMENT_TASK_CLAIM_SECONDS,
     DOCUMENT_TASK_MAX_ATTEMPTS, DocumentSource, DocumentStatus,
@@ -121,7 +121,7 @@ def test_failed_task_persists_and_can_retry(document_task_sessions, monkeypatch)
     assert (pending.status, pending.failure_reason, pending.attempt_count) == (DocumentStatus.PENDING, None, 0)
     assert run(document_tasks.drain, sessions) == 1
     assert read_task(sessions).status == DocumentStatus.READY
-    with pytest.raises(KnowledgeDocumentRetryError):
+    with pytest.raises(KnowledgeDocumentBusyError):
         document_tasks.enqueue(DOCUMENT_ID, sessions=sessions)
 
 

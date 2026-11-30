@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import re
 
 from app.core.knowledge import (
+    CHUNK_HEADING_SEPARATOR,
     CHUNK_HARD_MAX,
     CHUNK_MIN_CHARS,
     CHUNK_OVERLAP_MAX,
@@ -147,7 +148,7 @@ def split_document(title: str, content: str) -> list[ChunkDraft]:
     chunks: list[ChunkDraft] = []
     for group_start, group_end, first_number, last_number in _paragraph_groups(content):
         paragraph_label = str(first_number) if first_number == last_number else f"{first_number}-{last_number}"
-        heading_path = f"{title} > 第{paragraph_label}段"
+        heading_path = f"{title}{CHUNK_HEADING_SEPARATOR}第{paragraph_label}段"
         for char_start, char_end in _chunk_ranges(content, group_start, group_end):
             # 新手注意：偏移像书签，左端包含、右端不包含，打开原文就能还原这块文字。
             chunks.append(ChunkDraft(len(chunks), heading_path, content[char_start:char_end], char_start, char_end))

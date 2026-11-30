@@ -33,6 +33,7 @@ DOCUMENT_FILE_EXTENSIONS = frozenset({
     ".txt", ".md", ".pdf", ".docx", ".pptx", ".xlsx", ".png", ".jpg", ".jpeg", ".mp4", ".webm",
 })
 CHUNK_HEADING_PATH_LENGTH = 120
+CHUNK_HEADING_SEPARATOR = " > "
 CHUNK_MIN_CHARS = 400
 CHUNK_TARGET_MAX = 600
 CHUNK_HARD_MAX = 800

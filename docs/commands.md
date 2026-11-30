@@ -254,9 +254,23 @@ uv run --no-sync uvicorn app.main:app --workers 2 --loop asyncio:ProactorEventLo
 
 | 接口 | 成功响应 |
 |---|---|
+| `PATCH /knowledge-bases/{id}` | 200，返回完整 `KnowledgeBaseItem`。可只改 `name` 或 `description`，空白说明按 null 保存 |
 | `POST /knowledge-bases/{id}/documents/file` | 202，包含 `document_id` 和既有文档字段，状态为 PENDING |
+| `PATCH /knowledge-bases/{id}/documents/{document_id}` | 200，返回文档条目。仅 READY 和 FAILED 可改标题，排队重切时返回 PENDING |
 | `GET /knowledge-bases/{id}/documents/{document_id}/status` | 200，返回 `document_id`、`status`、`failure_reason` 和 `updated_at` |
-| `POST /knowledge-bases/{id}/documents/{document_id}/retry` | 202，将本人失败文档重新排队，沿用原编号。文档不可见返回 `404/4002`，状态不允许或原件缺失返回 `409/4013` |
+| `POST /knowledge-bases/{id}/documents/{document_id}/retry` | FAILED 新入队返回 202，PENDING 重复调用返回 200 和当前状态。响应字段与状态接口相同 |
+
+改库名或说明时只写库元数据。改文档标题时保留文档编号。READY 文档只有在所有有效切片都以原题为完整首段且新路径不超长时，才在同一事务替换路径并保留切片编号。否则排队按原文重切，日志记录文档编号和重切原因。
+
+重试优先使用仍存在的原件（`task_kind=1`），仅剩可用原文时重新切分（`task_kind=2`）。新入队会清空失败原因和认领时间，将认领次数归零。
+
+| HTTP / 业务码 | 触发条件与提示 |
+|---|---|
+| `422/1000` | 修改参数不合法。库名去空白后 1–50 字，说明最多 200 字，文档标题 1–100 字 |
+| `404/4001` | 修改时知识库不存在或不可见 |
+| `404/4002` | 文档不存在或不可见 |
+| `409/4013` | `CODE_KNOWLEDGE_DOCUMENT_BUSY`。READY、PARSING、CHUNKING、INDEXING 拒绝重试，提示「文档正在处理中，请稍后再试」。处理中改标题提示「文档正在处理中，请稍后再改」 |
+| `409/4014` | `CODE_KNOWLEDGE_SOURCE_GONE`。原文件已清理，请重新上传 |
 
 上传只等待接收与登记。视频接收预算 `DOCUMENT_VIDEO_RECEIVE_TIMEOUT_SECONDS` 默认 300 秒，视频接收超时返回 `408/4012`，接收尺寸和类型错误仍返回 413 和 415。后台的 `DOCUMENT_VIDEO_QUEUE_TIMEOUT_SECONDS` 默认 600 秒，限制 PENDING 等待认领。视频单任务解析预算 `DOCUMENT_VIDEO_PARSE_TIMEOUT_SECONDS` 默认 900 秒，包括认领后等待原有 ASR 串行名额的时间。视频通道内部沿用自己的 ASR 名额限制与超时。其他小文件接收和解析各为 30 秒，图片后台解析沿用 OCR 120 秒及 10 秒收尾预算。浏览器仍使用现有视频 31 分钟、图片 3 分钟的请求上限。
 

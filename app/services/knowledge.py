@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import KnowledgeChunkNotFoundError, KnowledgeDocumentNotFoundError
 from app.core.knowledge import (
-    DISABLED_KIND_NOTES, ENABLED_FILE_KINDS, FILE_EXTENSION_KINDS, FILE_KIND_NAMES, SOFT_DELETED, DocumentStatus,
+    DISABLED_KIND_NOTES, ENABLED_FILE_KINDS, FILE_EXTENSION_KINDS, FILE_KIND_NAMES, SOFT_DELETED,
 )
 from app.core.logging import get_logger
 from app.models.chat import ChatSession
@@ -16,6 +16,7 @@ from app.schemas.knowledge import (
     KnowledgeBaseItem,
     KnowledgeBaseListQuery,
     KnowledgeBaseListResponse,
+    KnowledgeBaseUpdate,
     KnowledgeChunkDetail,
     KnowledgeChunkItem,
     KnowledgeChunkListResponse,
@@ -52,6 +53,26 @@ def create_knowledge_base(
         db_session.flush()
         knowledge_base_item = KnowledgeBaseItem.model_validate(knowledge_base)
     return knowledge_base_item
+
+
+# 做什么：只修改本人知识库显式提交的元数据
+# 入参：独立写入会话、用户、库编号和已校验的补丁
+# 返回：含当前文档数的知识库条目；不可见时抛 404/4001
+def update_knowledge_base(
+    db_session: Session, owner_id: int, knowledge_base_id: int, payload: KnowledgeBaseUpdate,
+) -> KnowledgeBaseItem:
+    with db_session.begin():
+        knowledge_base = require_owned_base(db_session, owner_id, knowledge_base_id, lock=True)
+        if payload.name is not None:
+            knowledge_base.name = payload.name
+        if "description" in payload.model_fields_set:
+            knowledge_base.description = payload.description or None
+        knowledge_base.updated_at = func.now()
+        db_session.flush()
+        item = KnowledgeBaseItem.model_validate(knowledge_base)
+        counts = _count_documents_by_base(db_session, owner_id, [knowledge_base_id])
+        item.document_count = counts.get(knowledge_base_id, 0)
+    return item
 
 
 # 做什么：按编号倒序列出当前用户的未删除知识库
@@ -163,14 +184,13 @@ def get_knowledge_document_status(
     )
 
 
-# 做什么：重新排队一条失败的本人文档
+# 做什么：重新排队失败文档或返回已有排队状态
 # 入参：归属用户、知识库和文档编号
-# 返回：已提交的 PENDING 状态；不可见或不可重试时抛业务错误
-def retry_knowledge_document(owner_id: int, knowledge_base_id: int, document_id: int) -> KnowledgeDocumentTaskStatus:
-    queued_at = enqueue(document_id, owner_id=owner_id, base_id=knowledge_base_id)
-    return KnowledgeDocumentTaskStatus(
-        document_id=document_id, status=DocumentStatus.PENDING, failure_reason=None, updated_at=queued_at,
-    )
+# 返回：是否新入队及已提交的 PENDING 状态；不可见或不可重试时抛业务错误
+def retry_knowledge_document(
+    owner_id: int, knowledge_base_id: int, document_id: int,
+) -> tuple[bool, KnowledgeDocumentTaskStatus]:
+    return enqueue(document_id, owner_id=owner_id, base_id=knowledge_base_id)
 
 
 # 做什么：限定切片归属、库编号和有效状态
