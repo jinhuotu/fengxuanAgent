@@ -237,7 +237,7 @@ uv run --no-sync uvicorn app.main:app --workers 2 --loop asyncio:ProactorEventLo
 
 视频暂不支持无音轨视频，返回 `422/4008`。视频画面 OCR 要求 Tesseract 和 `chi_sim` 就绪，缺失时返回 `503/4010`。单帧识别超时会终止对应子进程，单帧失败只计数并记录告警。整段画面无文字时保留语音并记录日志，语音和画面都没有文字时沿用空正文错误。画面在字幕窗内与语音合并，在字幕窗外使用画面时间单独切块。
 
-画面取样默认值集中在 `app/core/knowledge.py`，通过代码调整。
+画面参数通过代码调整。合并跨度上限定在 `app/services/knowledge_video_timeline.py`，其余默认值在 `app/core/knowledge.py`。
 
 | 常量 | 默认值 | 作用 |
 |---|---:|---|
@@ -248,7 +248,8 @@ uv run --no-sync uvicorn app.main:app --workers 2 --loop asyncio:ProactorEventLo
 | `DOCUMENT_VIDEO_FRAME_OCR_TIMEOUT_SECONDS` | 15 秒 | Tesseract 的单帧子进程时限 |
 | `DOCUMENT_VIDEO_SCREEN_TEXT_MAX_CHARS` | 200 字 | 每帧文字的入库上限 |
 | `DOCUMENT_VIDEO_STATIC_FRAME_INTERVAL_SECONDS` | 60 秒 | 只有一个场景时的采样间隔，短视频分成前后两个区间 |
-| `DOCUMENT_VIDEO_SCREEN_BLOCK_GAP_SECONDS` | 60 秒 | 相邻画面去重所允许的最大间隔，严格小于此值 |
+| `DOCUMENT_VIDEO_SCREEN_BLOCK_GAP_SECONDS` | 60 秒 | 相邻取帧时间差须小于等于此值，允许每 60 秒采一次的静态画面合并 |
+| `DOCUMENT_VIDEO_SCREEN_BLOCK_MAX_SECONDS` | 300 秒 | 合并后单块最长跨度，超出另起一块 |
 | `DOCUMENT_VIDEO_SCREEN_SIMILARITY_THRESHOLD` | 0.9 | 字符序列相似度须严格超过此值才合并 |
 
 ## 二之六、提交前自动检查
