@@ -256,6 +256,7 @@ uv run --no-sync uvicorn app.main:app --workers 2 --loop asyncio:ProactorEventLo
 |---|---|
 | `PATCH /knowledge-bases/{id}` | 200，返回完整 `KnowledgeBaseItem`。可只改 `name` 或 `description`，空白说明按 null 保存 |
 | `POST /knowledge-bases/{id}/documents/file` | 202，包含 `document_id` 和既有文档字段，状态为 PENDING |
+| `GET /knowledge-bases/{id}/documents` | 200，分页返回文档条目。每项附带只读的 `failure_reason`，无失败原因时为 null |
 | `PATCH /knowledge-bases/{id}/documents/{document_id}` | 200，返回文档条目。仅 READY 和 FAILED 可改标题，排队重切时返回 PENDING |
 | `GET /knowledge-bases/{id}/documents/{document_id}/status` | 200，返回 `document_id`、`status`、`failure_reason` 和 `updated_at` |
 | `POST /knowledge-bases/{id}/documents/{document_id}/retry` | FAILED 新入队返回 202，PENDING 重复调用返回 200 和当前状态。响应字段与状态接口相同 |

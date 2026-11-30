@@ -333,6 +333,7 @@ def list_knowledge_documents(
             KnowledgeDocument.id, KnowledgeDocument.title, KnowledgeDocument.char_count,
             KnowledgeDocument.status, KnowledgeDocument.source_type, KnowledgeDocument.file_type,
             KnowledgeDocument.file_name, KnowledgeDocument.file_size, KnowledgeDocument.created_at,
+            KnowledgeDocument.failure_reason,
         ).where(document_filter)
         item_query = item_query.order_by(KnowledgeDocument.id.desc()).offset(offset_count)
         item_rows = db_session.execute(item_query.limit(query.page_size)).mappings().all()

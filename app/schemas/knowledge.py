@@ -103,6 +103,7 @@ class KnowledgeDocumentItem(BaseModel):
     file_name: str | None
     file_size: int | None
     created_at: datetime
+    failure_reason: str | None = Field(json_schema_extra={"readOnly": True})
 
 
 class KnowledgeFileUploadAccepted(KnowledgeDocumentItem):

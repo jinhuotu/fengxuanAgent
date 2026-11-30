@@ -132,7 +132,7 @@ tests/test_chat_partial_save.py 使用 tests/partial_save_worker.py 在专用子
 `POST /knowledge-bases/{knowledge_base_id}/documents` 保存纯文本 JSON，正文保留空白。
 上传在一个事务里写入 `CHUNKING` 文档，同步保存所有切片，再更新为 `READY`。没有可用切片时返回 `500/5000`，写入整体回滚。
 `rag/chunking.py` 按空行划分段落，在较长段落内选取句末和重叠位置。切片偏移左闭右开，可直接从原文取回正文。
-`GET /knowledge-bases/{knowledge_base_id}/documents` 按文档编号倒序分页，返回公开字段。
+`GET /knowledge-bases/{knowledge_base_id}/documents` 按文档编号倒序分页，返回公开字段，包括已保存的只读失败原因 `failure_reason`。
 两个接口都复用登录校验，并按知识库编号、归属和软删除标志检查可见性。不可见时统一返回 `404/4001`。
 
 `POST /knowledge-bases/{knowledge_base_id}/documents/file` 接收 `multipart/form-data` 的单个 `file` 字段。先校验本人知识库及文件名，再按块落盘并检查实际类型。MP4、WebM 上限 200 MB，其他文件上限 10 MB，超限立即停止读取。持久原件登记与 PENDING 文档行完成后返回 202。

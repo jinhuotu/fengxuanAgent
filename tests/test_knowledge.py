@@ -29,6 +29,11 @@ DELETED_BASE_ID = 3
 SECOND_OWNER_BASE_ID = 4
 MISSING_BASE_ID = 999
 DOCUMENT_URL = f"{KNOWLEDGE_BASE_URL}/{OWNER_BASE_ID}/documents"
+DOCUMENT_ITEM_FIELDS = {
+    "id", "title", "char_count", "status", "source_type", "file_type", "file_name", "file_size", "created_at",
+    "failure_reason",
+}
+DOCUMENT_FAILURE_REASON = "文件没有可用正文，请检查内容后上传"
 
 
 # 做什么：为每条测试准备独立库、无角色用户及已提交的账号记录
@@ -188,7 +193,8 @@ def test_upload_document_preserves_content(knowledge_client, owner_headers, know
     assert response.status_code == 200
     assert response.json()["code"] == 0
     document_item = response.json()["data"]
-    assert set(document_item) == {"id", "title", "char_count", "status", "source_type", "file_type", "file_name", "file_size", "created_at"}
+    assert set(document_item) == DOCUMENT_ITEM_FIELDS
+    assert document_item["failure_reason"] is None
     assert document_item["title"] == title
     assert document_item["char_count"] == len(content)
     assert type(document_item["status"]) is int and document_item["status"] == DocumentStatus.READY
@@ -234,7 +240,8 @@ def test_document_list_filters_by_base_owner_and_deletion(
         KnowledgeDocument(id=4, knowledge_base_id=OWNER_BASE_ID, owner_id=OTHER_OWNER_ID, title="他人文档",
                           raw_content="原文", char_count=2, status=DocumentStatus.PENDING),
         KnowledgeDocument(id=5, knowledge_base_id=OWNER_BASE_ID, owner_id=OWNER_ID, title="新文档",
-                          raw_content="原文", char_count=2, status=DocumentStatus.FAILED),
+                          raw_content="原文", char_count=2, status=DocumentStatus.FAILED,
+                          failure_reason=DOCUMENT_FAILURE_REASON),
     ]
     with knowledge_sessions.begin() as seed_session:
         seed_session.add_all(documents)
@@ -244,7 +251,8 @@ def test_document_list_filters_by_base_owner_and_deletion(
     items = page_result["items"]
     assert (page_result["total"], page_result["page"], page_result["page_size"]) == (2, 1, 20)
     assert [(item["id"], item["status"]) for item in items] == [(5, 6), (1, 1)]
-    assert all(set(item) == {"id", "title", "char_count", "status", "source_type", "file_type", "file_name", "file_size", "created_at"} for item in items)
+    assert all(set(item) == DOCUMENT_ITEM_FIELDS for item in items)
+    assert [item["failure_reason"] for item in items] == [DOCUMENT_FAILURE_REASON, None]
     second_page = knowledge_client.get(f"{DOCUMENT_URL}?page=2&page_size=1", headers=owner_headers)
     assert second_page.status_code == 200
     assert second_page.json()["data"] == {"items": [items[1]], "total": 2, "page": 2, "page_size": 1}
