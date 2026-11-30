@@ -20,6 +20,7 @@ NEW_TITLE = "新标题"
 BODY = "第一段正文与原文偏移保持一致。"
 ORIGINAL_FILENAME = "原件.txt"
 ORIGINAL_BODY = "磁盘原件应优先于上一次保留的正文。"
+INTERNAL_HEADINGS = ("内部章节一", "内部章节一 > 内部章节二")
 
 
 # 做什么：通过既有同步接口创建包含标题前缀的文档
@@ -125,11 +126,93 @@ def seed_heading_path(sessions, document_id, heading_path):
         chunk.heading_path = heading_path
 
 
+# 做什么：模拟文件通道写入两个按章节划分的切片，保留正文和偏移
+# 入参：隔离会话、已有文档及两段章节路径
+# 返回：初始任务类型；写入失败时由数据库报错
+def seed_file_headings(sessions, document_id, first_heading, second_heading):
+    with sessions.begin() as db_session:
+        document = db_session.get(KnowledgeDocument, document_id)
+        document.source_type = DocumentSource.FILE
+        document.file_name = "fx_origin.md"
+        initial_kind = document.task_kind
+        first = db_session.scalar(select(KnowledgeChunk).where(KnowledgeChunk.document_id == document_id))
+        split_at = len(document.raw_content) // 2
+        first.heading_path = first_heading
+        first.content = document.raw_content[:split_at]
+        first.char_end = split_at
+        db_session.add(KnowledgeChunk(
+            document_id=document_id, owner_id=document.owner_id, knowledge_base_id=document.knowledge_base_id,
+            chunk_index=first.chunk_index + 1, heading_path=second_heading, content=document.raw_content[split_at:],
+            char_start=split_at, char_end=len(document.raw_content),
+        ))
+    return initial_kind
+
+
+# 做什么：验证改名保留文件通道产生的两个内部章节和原切片
+# 入参：模拟 Markdown 章节结构的 READY 文档
+# 返回：无；发生重切、切片变更或缺少保留日志时失败
+def test_patch_file_title_keeps_internal_headings_without_rechunk(
+    knowledge_client, knowledge_sessions, owner_headers, document_bases, caplog,
+):
+    document_id = create_document(knowledge_client, owner_headers)
+    initial_kind = seed_file_headings(knowledge_sessions, document_id, INTERNAL_HEADINGS[0], INTERNAL_HEADINGS[1])
+    earlier = read_chunks(knowledge_sessions, document_id)
+    assert tuple(chunk.heading_path for chunk in earlier) == INTERNAL_HEADINGS
+    with caplog.at_level("INFO", logger="app.services.knowledge_document_edits"):
+        edited = knowledge_client.patch(f"{DOCUMENT_URL}/{document_id}", json={"title": NEW_TITLE}, headers=owner_headers)
+    assert edited.status_code == 200
+    item = edited.json()["data"]
+    assert (item["id"], item["title"], item["status"]) == (document_id, NEW_TITLE, DocumentStatus.READY)
+    with knowledge_sessions() as db_session:
+        assert db_session.get(KnowledgeDocument, document_id).task_kind == initial_kind
+    assert f"切片标题未引用文档标题，跳过重切 | document_id={document_id} | chunk_count=2" in caplog.text
+    assert run(document_tasks.drain, knowledge_sessions) == 0
+    assert read_chunks(knowledge_sessions, document_id) == earlier
+
+
+# 做什么：确认部分章节引用旧标题时不发生部分写入，继续整篇重切
+# 入参：包含一段旧标题路径和一段独立章节路径的 READY 文档
+# 返回：无；没有正确入队或重切产物不一致时失败
+def test_patch_title_rechunks_when_only_some_headings_reference_old_title(
+    knowledge_client, knowledge_sessions, owner_headers, document_bases,
+):
+    document_id = create_document(knowledge_client, owner_headers)
+    seed_file_headings(knowledge_sessions, document_id, f"{OLD_TITLE} > 甲", "章节乙")
+    earlier = read_chunks(knowledge_sessions, document_id)
+    edited = knowledge_client.patch(f"{DOCUMENT_URL}/{document_id}", json={"title": NEW_TITLE}, headers=owner_headers)
+    assert edited.status_code == 200
+    assert edited.json()["data"]["status"] == DocumentStatus.PENDING
+    with knowledge_sessions() as db_session:
+        assert db_session.get(KnowledgeDocument, document_id).task_kind == DocumentTaskKind.RECHUNK
+    assert read_chunks(knowledge_sessions, document_id) == earlier
+    assert run(document_tasks.drain, knowledge_sessions) == 1
+    with knowledge_sessions() as db_session:
+        assert db_session.get(KnowledgeDocument, document_id).status == DocumentStatus.READY
+    chunk, = read_chunks(knowledge_sessions, document_id)
+    assert (chunk.heading_path, chunk.content) == (f"{NEW_TITLE} > 第1段", BODY)
+
+
+# 做什么：检查与旧标题相似但缺少层级分隔符的章节路径不受改名影响
+# 入参：一个以旧标题开头的独立章节路径
+# 返回：无；路径被替换或进入重切队列时失败
+def test_patch_title_keeps_similar_heading_without_separator(
+    knowledge_client, knowledge_sessions, owner_headers, document_bases,
+):
+    document_id = create_document(knowledge_client, owner_headers)
+    heading = f"{OLD_TITLE}的另一个章节"
+    seed_heading_path(knowledge_sessions, document_id, heading)
+    edited = knowledge_client.patch(f"{DOCUMENT_URL}/{document_id}", json={"title": NEW_TITLE}, headers=owner_headers)
+    assert edited.status_code == 200
+    assert edited.json()["data"]["status"] == DocumentStatus.READY
+    assert run(document_tasks.drain, knowledge_sessions) == 0
+    chunk, = read_chunks(knowledge_sessions, document_id)
+    assert chunk.heading_path == heading
+
+
 # 做什么：核对无法直接替换的标题会重新切分并沿用文档编号
-# 入参：前缀不匹配或替换后路径超长的 READY 文档
+# 入参：替换后路径超长的 READY 文档
 # 返回：无；入队状态、任务类型或切分结果不合法时失败
 @pytest.mark.parametrize(("heading_path", "title"), [
-    (f"{OLD_TITLE}的另一个章节", NEW_TITLE),
     (f"{OLD_TITLE} > ".ljust(CHUNK_HEADING_PATH_LENGTH, "节"), "新" * DOCUMENT_TITLE_LENGTH),
 ])
 def test_patch_title_rechunks_when_heading_replacement_is_unsafe(
