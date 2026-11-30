@@ -241,9 +241,9 @@ async def observe_worker_startup(sessions, monkeypatch):
 
 
 # 做什么：在扫描后的消费入口发出已启动信号
-# 入参：启动事件、会话工厂和是否仅领取视频
+# 入参：启动事件、会话工厂、任务类别及执行器状态
 # 返回：无，交由 lifespan 结束测试
-async def signal_startup(started, sessions, video_only):
+async def signal_startup(started, sessions, video_only, worker_status):
     started.set()
 
 

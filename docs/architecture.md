@@ -138,6 +138,7 @@ tests/test_chat_partial_save.py 使用 tests/partial_save_worker.py 在专用子
 `POST /knowledge-bases/{knowledge_base_id}/documents/file` 接收 `multipart/form-data` 的单个 `file` 字段。先校验本人知识库及文件名，再按块落盘并检查实际类型。MP4、WebM 上限 200 MB，其他文件上限 10 MB，超限立即停止读取。持久原件登记与 PENDING 文档行完成后返回 202。
 `services/document_tasks.py` 随应用启动，通过独立会话认领任务。MySQL 用 `FOR UPDATE SKIP LOCKED`，解析在事务外运行。每进程为视频原件解析单设一个消费者，ASR 名额空闲时才认领，其他消费者可以继续处理短文件与维护任务。原文、切片和完成状态分阶段提交。恢复扫描处理长期无有效认领的任务，旧执行者不能覆盖新认领。READY 和删除接口提交后尝试清理原件。FAILED 保存公开原因和限期可重试的原件，启动及周期扫描清理到期原件和普通孤儿。
 文件解析仍使用各自的通道。正文错误、页数限制和媒体引擎缺失在后台写入失败原因。向量同步与全文自检异常记日志，仍可进入 READY。
+每个应用进程监督自己的文档消费者与维护任务。任务组异常会触发重启，连续三次失败后停止重启，`GET /health` 用 HTTP 503 报告本进程文档执行器不可用。
 `GET /knowledge-bases/{knowledge_base_id}/documents/{document_id}/status` 返回任务状态和失败原因。`POST /knowledge-bases/{knowledge_base_id}/documents/{document_id}/retry` 由归属校验后的失败文档重新进入 PENDING。接收预算、状态契约和目录配置见 [命令手册](commands.md#知识库后台文件任务)。
 
 `POST /knowledge-bases/{knowledge_base_id}/search` 先检查知识库归属，再检索该库内本人已就绪文档的未删除切片。

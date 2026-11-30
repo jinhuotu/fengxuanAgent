@@ -12,7 +12,7 @@ from time import perf_counter
 from uuid import uuid4
 
 from anyio import to_thread
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 
@@ -26,7 +26,6 @@ from app.api.v1.plan import router as plan_router
 from app.core.config import get_settings
 from app.core.errors import register_exception_handlers
 from app.core.logging import bind_request_id, get_logger, release_request_id, setup_logging
-from app.db.session import SessionLocal
 from app.db import session as database_session
 from app.services.chat_recovery import recovery_lifespan
 from app.services.chat_prewarm import prewarm_lifespan
@@ -51,13 +50,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     async with (
         recovery_lifespan(database_session.SessionLocal),
         prewarm_lifespan() as prewarm_queue,
-        worker_lifespan(database_session.SessionLocal),
+        worker_lifespan(database_session.SessionLocal) as document_worker_status,
     ):
         app.state.chat_prewarm_queue = prewarm_queue
+        app.state.document_worker_status = document_worker_status
         try:
             yield
         finally:
             app.state.chat_prewarm_queue = None
+            app.state.document_worker_status = None
     logger.info("服务关闭")
 
 
@@ -116,12 +117,19 @@ app.include_router(knowledge_chunk_router)
 app.include_router(plan_router)
 
 
-# 做什么：确认服务活着、数据库能连
-# 入参：无
-# 返回：统一响应；库不通时抛出异常，交给全局处理器转 500 并记日志
+# 做什么：确认数据库可连接，并报告本进程的文档执行器状态
+# 入参：当前请求及用于设置健康 HTTP 状态的响应对象
+# 返回：统一响应；执行器停止时为 503，数据库错误仍交给全局处理器
 # 为什么每次都真查一次库：这个接口的用途就是探活，"服务在但库挂了"必须能被发现
-@app.get("/health", summary="健康检查")
-def health_check() -> dict:
-    with SessionLocal() as db:
+@app.get(
+    "/health", summary="健康检查",
+    responses={status.HTTP_503_SERVICE_UNAVAILABLE: {"description": "文档执行器不可用"}},
+)
+def health_check(request: Request, response: Response) -> dict:
+    with database_session.SessionLocal() as db:
         db.execute(text("select 1"))
-    return success({"status": "ok", "database": "ok"})
+    worker_status = getattr(request.app.state, "document_worker_status", None)
+    if worker_status is None or worker_status.unavailable.is_set():
+        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+        return success({"status": "degraded", "database": "ok", "document_worker": "unavailable"}, "文档执行器不可用")
+    return success({"status": "ok", "database": "ok", "document_worker": "ok"})

@@ -279,6 +279,8 @@ uv run --no-sync uvicorn app.main:app --workers 2 --loop asyncio:ProactorEventLo
 
 文档就绪后清理原件。删文档或删库提交后立即尝试删除对应原件，文件系统失败只记日志。FAILED 原件从文档 `updated_at` 起保留 7 天（`DOCUMENT_FAILED_UPLOAD_RETENTION_SECONDS`），到期后仍可用已有原文重切。原件清理在启动时及每小时执行（`DOCUMENT_ORPHAN_SCAN_SECONDS`）。无有效文档引用的普通孤儿文件须超过 24 小时才清理。
 
+每个进程独立监督文档消费者。任务组异常时记录日志，等待 1 秒后重启该组。执行器完整处理一次任务后清空连续失败计数。连续 3 次任务组异常后停止重启。数据库可用时，`GET /health` 返回 HTTP 503、`status=degraded` 和 `document_worker=unavailable`，直至该进程重启。正常时 `document_worker=ok`。
+
 后台认领日志的 `queued_ms` 表示数据库排队时间。视频转写日志继续记录 ASR 名额等待 `queued_ms`、`load_ms`、`transcribe_ms` 和 `screen_text_ms`，以及 `scene_count`、`frame_count`、`ocr_text_frames`、`skipped_frames`、`app_pid`、`worker_pid`。`skipped_frames` 仅计 OCR 失败或超时。
 
 ## 二之六、提交前自动检查

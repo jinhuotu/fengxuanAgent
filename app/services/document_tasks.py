@@ -2,6 +2,7 @@
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from functools import partial
 from time import monotonic
 
@@ -10,7 +11,10 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import get_settings
-from app.core.knowledge import DOCUMENT_ORPHAN_SCAN_SECONDS, DOCUMENT_TASK_POLL_SECONDS, DOCUMENT_TASK_SCAN_LIMIT
+from app.core.knowledge import (
+    DOCUMENT_ORPHAN_SCAN_SECONDS, DOCUMENT_TASK_POLL_SECONDS, DOCUMENT_TASK_SCAN_LIMIT,
+    DOCUMENT_WORKER_FAILURE_LIMIT, DOCUMENT_WORKER_RESTART_DELAY_SECONDS,
+)
 from app.core.logging import get_logger
 from app.db import session as database_session
 from app.schemas.knowledge import KnowledgeDocumentTaskStatus
@@ -21,6 +25,14 @@ from app.services.document_upload_files import clean_orphan_uploads
 
 logger = get_logger(__name__)
 DOCUMENT_WORKER_NAME = "knowledge-document-worker"
+
+
+@dataclass
+class DocumentWorkerStatus:
+    """供监督循环、消费者和同进程健康检查共用的状态。"""
+
+    consecutive_failures: int = 0
+    unavailable: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 # 做什么：将已有失败文档重新放回持久队列
@@ -89,15 +101,20 @@ async def drain_tasks(sessions: sessionmaker[Session], video_only: bool) -> int:
 
 
 # 做什么：每发现空闲名额就继续处理，自然等待时才暂停轮询
-# 入参：独立会话工厂及是否仅处理视频解析
+# 入参：独立会话工厂、是否仅处理视频解析及本进程执行器状态
 # 返回：持续到应用关闭，数据库故障记录后重试
-async def consume_tasks(sessions: sessionmaker[Session], video_only: bool) -> None:
+async def consume_tasks(
+    sessions: sessionmaker[Session], video_only: bool, worker_status: DocumentWorkerStatus,
+) -> None:
     while True:
+        handled = False
         try:
-            if await run_one(sessions, video_only):
-                continue
+            handled = await run_one(sessions, video_only)
         except SQLAlchemyError:
             logger.exception("文档后台任务数据库操作失败，下一轮重试")
+        if handled:
+            worker_status.consecutive_failures = 0
+            continue
         await asyncio.sleep(DOCUMENT_TASK_POLL_SECONDS)
 
 
@@ -127,10 +144,10 @@ async def scan_uploads(sessions: sessionmaker[Session]) -> None:
         logger.exception("文档上传原件扫描失败")
 
 
-# 做什么：先恢复和清理，再启动进程内的消费者及状态维护
-# 入参：应用进程的独立会话工厂
-# 返回：持续到被 lifespan 取消；初次扫描失败不中断应用启动
-async def run_worker(sessions: sessionmaker[Session]) -> None:
+# 做什么：恢复和清理后启动一组消费者及状态维护
+# 入参：进程的独立会话工厂及共享的执行器状态
+# 返回：持续到关闭；消费者异常交给监督循环
+async def run_consumer_group(sessions: sessionmaker[Session], worker_status: DocumentWorkerStatus) -> None:
     try:
         recovered = await to_thread.run_sync(recover_tasks, sessions)
         logger.info("文档任务启动扫描完成 | updated_documents=%s", recovered)
@@ -140,17 +157,43 @@ async def run_worker(sessions: sessionmaker[Session]) -> None:
     async with asyncio.TaskGroup() as group:
         group.create_task(maintain_tasks(sessions))
         for video_only in video_slots():
-            group.create_task(consume_tasks(sessions, video_only))
+            group.create_task(consume_tasks(sessions, video_only, worker_status))
+
+
+# 做什么：监督消费者任务组，达到连续失败上限时停止重启
+# 入参：独立会话工厂及可由健康检查观察的状态
+# 返回：取消时直接退出；连续失败到上限则标记不可用并退出
+async def run_worker(
+    sessions: sessionmaker[Session], worker_status: DocumentWorkerStatus | None = None,
+) -> None:
+    worker_status = worker_status or DocumentWorkerStatus()
+    # 新手注意：一组窗口因异常一起关停，监督循环负责重开，并在反复故障时亮停机灯。
+    while True:
+        try:
+            await run_consumer_group(sessions, worker_status)
+        except Exception:
+            worker_status.consecutive_failures += 1
+            logger.exception("文档消费者任务组异常 | consecutive_failures=%s", worker_status.consecutive_failures)
+        else:
+            return
+        if worker_status.consecutive_failures >= DOCUMENT_WORKER_FAILURE_LIMIT:
+            worker_status.unavailable.set()
+            logger.error("文档执行器不可用，停止重启 | consecutive_failures=%s", worker_status.consecutive_failures)
+            return
+        await asyncio.sleep(DOCUMENT_WORKER_RESTART_DELAY_SECONDS)
 
 
 # 做什么：将后台执行器绑定在应用进程内，关闭时取消本轮工作
 # 入参：应用当前的同步会话工厂
-# 返回：异步上下文管理器；中断任务由其他进程或重启后恢复
+# 返回：可观察的同进程状态；中断任务由其他进程或重启后恢复
 @asynccontextmanager
-async def worker_lifespan(sessions: sessionmaker[Session] | None = None) -> AsyncIterator[None]:
-    worker = asyncio.create_task(run_worker(sessions or database_session.SessionLocal), name=DOCUMENT_WORKER_NAME)
+async def worker_lifespan(sessions: sessionmaker[Session] | None = None) -> AsyncIterator[DocumentWorkerStatus]:
+    worker_status = DocumentWorkerStatus()
+    worker = asyncio.create_task(
+        run_worker(sessions or database_session.SessionLocal, worker_status), name=DOCUMENT_WORKER_NAME,
+    )
     try:
-        yield
+        yield worker_status
     finally:
         worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
