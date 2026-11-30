@@ -8,6 +8,7 @@ from app.services.knowledge_channel_common import DRAFT_JOINER
 
 SCREEN_TEXT_PREFIX = "画面文字："
 SCREEN_TEXT_SEPARATOR = "\n"
+DOCUMENT_VIDEO_SCREEN_BLOCK_MAX_SECONDS = 300
 TimedText = tuple[float, float, str]
 
 
@@ -29,10 +30,11 @@ class ScreenFrame:
 
 
 # 做什么：用字符序列比对相邻帧，支持中英文且无需额外分词
-# 入参：两个按时间排列的画面块
-# 返回：间隔小于 60 秒且相似度超过门槛时为 True
+# 入参：两个按取帧时间排列的原始画面
+# 返回：取帧间隔不超过门槛且相似度超过门槛时为 True
 def can_merge_frames(previous: ScreenFrame, current: ScreenFrame) -> bool:
-    if current.sample.start - previous.sample.end >= DOCUMENT_VIDEO_SCREEN_BLOCK_GAP_SECONDS:
+    # 允许等于间隔门槛，让每分钟取一次的静态画面也能去重。
+    if current.sample.timestamp - previous.sample.timestamp > DOCUMENT_VIDEO_SCREEN_BLOCK_GAP_SECONDS:
         return False
     # 新手注意：字符匹配像拿两张幻灯片逐字对照，少量 OCR 误差也能认成同一页。
     similarity = SequenceMatcher(None, previous.text, current.text, autojunk=False).ratio()
@@ -64,16 +66,21 @@ def fit_silent_frame(frame: ScreenFrame, subtitles: list[TimedText]) -> ScreenFr
     return replace(frame, sample=FrameSample(start, end, sample.timestamp))
 
 
-# 做什么：在匹配字幕前合并相邻的相似画面，长时间展示只保留一次
+# 做什么：在匹配字幕前合并相邻的相似画面，超过合并跨度则另起一块
 # 入参：按取帧时间排序的画面文字
 # 返回：保留最早取帧时间、合并持续区间和较完整文字的画面块
 def merge_adjacent_frames(frames: list[ScreenFrame]) -> list[ScreenFrame]:
-    merged: list[ScreenFrame] = []
-    for frame in frames:
-        if merged and can_merge_frames(merged[-1], frame):
-            previous = merged[-1]
-            text = max(previous.text, frame.text, key=len)
-            sample = replace(previous.sample, end=max(previous.sample.end, frame.sample.end))
+    if not frames:
+        return []
+    merged = [frames[0]]
+    for previous_frame, frame in zip(frames, frames[1:]):
+        block = merged[-1]
+        end = max(block.sample.end, frame.sample.end)
+        # 新手注意：像给同一页幻灯片每五分钟打一个书签，便于从搜索结果跳回查看。
+        within_span = end <= block.sample.start + DOCUMENT_VIDEO_SCREEN_BLOCK_MAX_SECONDS
+        if within_span and can_merge_frames(previous_frame, frame):
+            text = max(block.text, frame.text, key=len)
+            sample = replace(block.sample, end=end)
             merged[-1] = ScreenFrame(sample, text)
         else:
             merged.append(frame)

@@ -149,6 +149,28 @@ def test_same_slide_across_subtitle_windows_is_written_once() -> None:
     ]
 
 
+# 做什么：验证连续静止十分钟的同一页画面按五分钟切块
+# 入参：静态视频的实际采样区间，每帧识别出相同文字
+# 返回：无；块数、时间标题或画面正文不符时失败
+def test_static_slide_is_split_into_five_minute_blocks() -> None:
+    duration = 600
+    samples = knowledge_video_screen.select_frame_samples([(0, duration)], duration)
+    frames = [ScreenFrame(sample, REPEATED_TEXT) for sample in samples]
+    timeline = merge_video_text([], frames)
+    drafts = knowledge_channel_video.collect_video_drafts(timeline)
+    assert [draft.heading_path for draft in drafts] == ["第1段（00:00–05:00）", "第2段（05:00–10:00）"]
+    assert [draft.content for draft in drafts] == ["画面文字：" + REPEATED_TEXT] * 2
+
+
+# 做什么：验证首尾相接的两个场景仍按真实取帧时间判断间隔
+# 入参：文本相同但取帧点相差五分钟的两个画面
+# 返回：无；实际取帧间隔被忽略时失败
+def test_same_text_sampled_five_minutes_apart_does_not_merge() -> None:
+    earlier = ScreenFrame(FrameSample(0, 300, 150), REPEATED_TEXT)
+    later = ScreenFrame(FrameSample(300, 600, 450), REPEATED_TEXT)
+    assert not can_merge_frames(earlier, later)
+
+
 # 做什么：确认单帧无字和超时可区分，后续画面仍识别并限长
 # 入参：FFmpeg 与 OCR 替身
 # 返回：无；空帧误计为失败、单帧超时中断或截断规则失效时失败
