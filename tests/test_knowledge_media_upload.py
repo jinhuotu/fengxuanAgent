@@ -17,6 +17,7 @@ from app.core import media_tools
 from app.main import app
 from app.models.knowledge import KnowledgeDocument
 from app.services import knowledge_channel_image, knowledge_channel_video, knowledge_upload
+from app.services.knowledge_video_screen import VideoScreenText
 from tests.test_knowledge import DOCUMENT_URL, document_bases, knowledge_client, knowledge_sessions, owner_headers
 from tests.test_knowledge_file_upload import FILE_URL, assert_no_documents
 
@@ -50,6 +51,14 @@ def test_media_health_degrades_when_tools_are_missing(monkeypatch) -> None:
 @pytest.fixture(autouse=True)
 def fake_video_tool_paths(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(knowledge_channel_video, "resolve_media_tool", lambda name, _settings: tmp_path / name)
+    monkeypatch.setattr(knowledge_channel_video, "read_video_screen_text", no_screen_text)
+
+
+# 做什么：给旧的音轨上传用例提供无字画面，保留原语音链路和断言
+# 入参：工具绝对路径、视频路径、容器格式、时长和画面起点
+# 返回：无字画面结果
+async def no_screen_text(_ffmpeg, _path, _demuxer, _duration, _video_offset) -> VideoScreenText:
+    return VideoScreenText([])
 
 
 # 做什么：现场生成能通过 Pillow 校验的图片

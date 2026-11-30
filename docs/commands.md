@@ -222,6 +222,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/prepare_media_to
 # 验证真实 OCR、MP4 和 WebM，使用隔离 SQLite
 uv run --no-sync --no-env-file python -m pytest tests/test_smoke_knowledge_media.py -m smoke -q
 
+# 验证抽帧、OCR 失败策略和字幕合流偏移
+uv run --no-sync --no-env-file python -m pytest tests/test_knowledge_video_screen.py -q
+
 # Windows 多 worker 启动示例。不要同时使用 --reload。
 uv run --no-sync uvicorn app.main:app --workers 2 --loop asyncio:ProactorEventLoop --port 8081
 ```
@@ -230,7 +233,23 @@ uv run --no-sync uvicorn app.main:app --workers 2 --loop asyncio:ProactorEventLo
 
 视频接收、等名额、解析分别使用 `DOCUMENT_VIDEO_RECEIVE_TIMEOUT_SECONDS`（300 秒）、`DOCUMENT_VIDEO_QUEUE_TIMEOUT_SECONDS`（600 秒）和 `DOCUMENT_VIDEO_PARSE_TIMEOUT_SECONDS`（900 秒）。文件头尚无法判定类型时沿用 30 秒保护，识别为视频后从请求开始计算接收预算。图片用 `DOCUMENT_IMAGE_OCR_TIMEOUT_SECONDS`（120 秒）约束 Tesseract，后端图片解析请求另外留 10 秒校验和收尾。把这些环境变量调高时，浏览器和反向代理也需要足够的等待时间。默认浏览器等待视频 31 分钟、图片 3 分钟。
 
-超时返回 `408/4012`（视频接收）、`503/4011`（视频排队）或 `408/4009`（解析，包括图片文字识别）。成功转写日志记录 `queued_ms`、`load_ms`、`transcribe_ms`、`app_pid`、`worker_pid`，便于区分排队与模型加载。
+超时返回 `408/4012`（视频接收）、`503/4011`（视频排队）或 `408/4009`（解析，包括图片文字识别）。转写日志记录 `queued_ms`、`load_ms`、`transcribe_ms`、`screen_text_ms`、`scene_count`、`frame_count`、`ocr_text_frames`、`skipped_frames`、`app_pid` 和 `worker_pid`。`skipped_frames` 仅计 OCR 失败或超时，无字帧可从总帧数扣除文字帧和失败帧得到。
+
+视频暂不支持无音轨视频，返回 `422/4008`。视频画面 OCR 要求 Tesseract 和 `chi_sim` 就绪，缺失时返回 `503/4010`。单帧识别超时会终止对应子进程，单帧失败只计数并记录告警。整段画面无文字时保留语音并记录日志，语音和画面都没有文字时沿用空正文错误。画面在字幕窗内与语音合并，在字幕窗外使用画面时间单独切块。
+
+画面取样默认值集中在 `app/core/knowledge.py`，通过代码调整。
+
+| 常量 | 默认值 | 作用 |
+|---|---:|---|
+| `DOCUMENT_VIDEO_SCENE_THRESHOLD` | 0.4 | FFmpeg 转场分数门槛 |
+| `DOCUMENT_VIDEO_FRAME_MAX_EDGE` | 1280 像素 | FFmpeg 输出图片长边上限 |
+| `DOCUMENT_VIDEO_FRAMES_PER_SCENE` | 1 | 每场景取中点一帧 |
+| `DOCUMENT_VIDEO_OCR_MAX_FRAMES` | 300 | 超出时在整条时间轴等间隔选取 |
+| `DOCUMENT_VIDEO_FRAME_OCR_TIMEOUT_SECONDS` | 15 秒 | Tesseract 的单帧子进程时限 |
+| `DOCUMENT_VIDEO_SCREEN_TEXT_MAX_CHARS` | 200 字 | 每帧文字的入库上限 |
+| `DOCUMENT_VIDEO_STATIC_FRAME_INTERVAL_SECONDS` | 60 秒 | 只有一个场景时的采样间隔，短视频分成前后两个区间 |
+| `DOCUMENT_VIDEO_SCREEN_BLOCK_GAP_SECONDS` | 60 秒 | 相邻画面去重所允许的最大间隔，严格小于此值 |
+| `DOCUMENT_VIDEO_SCREEN_SIMILARITY_THRESHOLD` | 0.9 | 字符序列相似度须严格超过此值才合并 |
 
 ## 二之六、提交前自动检查
 

@@ -9,7 +9,9 @@ from app.core.config import get_settings
 from app.core.errors import (
     KnowledgeMediaUnavailableError, KnowledgeUploadContentError, KnowledgeUploadParseError, KnowledgeUploadTimeoutError,
 )
-from app.core.media_tools import TESSDATA_OPTION, TESSERACT, inspect_ocr, log_missing_tool, resolve_media_tool
+from app.core.media_tools import (
+    SIMPLIFIED_CHINESE, TESSDATA_OPTION, TESSERACT, OcrTool, inspect_ocr, log_missing_tool, resolve_media_tool,
+)
 from app.rag.chunking import ChunkDraft
 from app.services.knowledge_channel_common import make_draft
 
@@ -37,23 +39,35 @@ def validate_image(image_bytes: bytes) -> None:
         image.load()
 
 
-# 做什么：用 Tesseract 识别简体中文和英文
-# 入参：已经验证能解码的图片字节
-# 返回：OCR 文字；程序缺失或识别失败时抛解析错误
-def recognize_text(image_bytes: bytes) -> str:
+# 做什么：核对 OCR 可执行文件和调用者要求的语言包
+# 入参：是否强制要求简体中文语言包
+# 返回：可用引擎；程序或所需语言包缺失时抛 503
+def require_ocr_tool(require_chinese: bool = False) -> OcrTool:
     settings = get_settings()
     path = resolve_media_tool(TESSERACT, settings)
     ocr = inspect_ocr(path, settings.knowledge_ocr_languages)
-    if ocr.path is None or ocr.language is None:
+    missing_chinese = require_chinese and SIMPLIFIED_CHINESE not in ocr.available_languages
+    if ocr.path is None or ocr.language is None or missing_chinese:
         log_missing_tool(TESSERACT, settings)
         raise KnowledgeMediaUnavailableError(OCR_ENGINE_MISSING_MESSAGE)
+    return ocr
+
+
+# 做什么：用 Tesseract 识别图片并在超时后终止、回收子进程
+# 入参：图片字节、可选子进程时限、是否要求简体中文包
+# 返回：OCR 文字；程序缺失、超时或识别失败时抛对应错误
+def recognize_text(image_bytes: bytes, timeout_seconds: float | None = None, *, require_chinese: bool = False) -> str:
+    settings = get_settings()
+    ocr = require_ocr_tool(require_chinese)
+    if timeout_seconds is None:
+        timeout_seconds = settings.document_image_ocr_timeout_seconds
     # 新手注意：OCR 像把照片上的字抄进笔记本，原有行与空行用于保留段落。
     command = [str(ocr.path), OCR_INPUT, OCR_OUTPUT, OCR_LANGUAGE_OPTION, ocr.language]
     if ocr.tessdata:
         command.extend([TESSDATA_OPTION, str(ocr.tessdata)])
     try:
-        result = run(command, input=image_bytes, capture_output=True, check=True,
-                     timeout=settings.document_image_ocr_timeout_seconds)
+        # subprocess.run 在报告 TimeoutExpired 前终止并等待子进程退出。
+        result = run(command, input=image_bytes, capture_output=True, check=True, timeout=timeout_seconds)
     except OSError as error:
         log_missing_tool(TESSERACT, settings)
         raise KnowledgeMediaUnavailableError(OCR_ENGINE_MISSING_MESSAGE) from error

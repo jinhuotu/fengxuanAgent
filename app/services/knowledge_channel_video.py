@@ -1,9 +1,10 @@
-"""把视频的第一条音轨转成带时间轴的知识库切片。"""
+"""把视频音轨和画面文字合并为带时间轴的知识库切片。"""
 from collections.abc import Generator, Iterable
 from contextlib import closing
 from dataclasses import dataclass, replace
 from functools import lru_cache
 import json
+from math import isfinite
 from os import getpid
 from pathlib import Path
 from subprocess import DEVNULL, CalledProcessError
@@ -28,6 +29,8 @@ from app.core.media_tools import (
 )
 from app.rag.chunking import ChunkDraft
 from app.services.knowledge_channel_common import DRAFT_JOINER, make_draft
+from app.services.knowledge_video_screen import VideoScreenText, read_video_screen_text
+from app.services.knowledge_video_timeline import TimedText, merge_video_text
 
 if TYPE_CHECKING:
     from faster_whisper import WhisperModel
@@ -46,7 +49,7 @@ AUDIO_PCM_SCALE = 32768
 AUDIO_WINDOW_SECONDS = 300
 FIRST_AUDIO_STREAM = "0:a:0"
 MEDIA_INPUT_OPTIONS = ("-v", "error", "-protocol_whitelist", "file")
-MEDIA_METADATA_FIELDS = "format=duration:stream=codec_type"
+MEDIA_METADATA_FIELDS = "format=duration,start_time:stream=codec_type,start_time"
 VIDEO_HEADING = "第{}段（{}–{}）"
 SECONDS_PER_MINUTE = 60
 MILLISECONDS_PER_SECOND = 1000
@@ -72,10 +75,20 @@ asr_limiter = CapacityLimiter(ASR_WORKERS)
 class VideoTranscription:
     """可从工作进程返回的字幕和分段计时。"""
 
-    drafts: list[ChunkDraft]
+    subtitles: list[TimedText]
     load_ms: float
     transcribe_ms: float
     worker_pid: int
+
+
+# 新手注意：容器的时间轴像总尺，晚几秒开始的轨道也要用同一把尺标时间。
+@dataclass(frozen=True)
+class VideoTiming:
+    """容器时长及音轨、画面各自在容器时间轴的起点。"""
+
+    duration: float | None
+    audio_offset: float
+    video_offset: float
 
 
 # 做什么：取得视频处理必须使用的绝对工具路径
@@ -105,10 +118,46 @@ async def run_media_command(command: list[str], failure_message: str) -> bytes:
     return result.stdout
 
 
-# 做什么：用 ffprobe 读取视频时长和各条轨道的类型
+# 做什么：解析 ffprobe 的秒数，缺值或非有限值按未知处理
+# 入参：探测到的可选秒数
+# 返回：有效秒数或 None；格式不合法由探测入口报告
+def parse_media_seconds(value: str | None) -> float | None:
+    if value in (None, "N/A"):
+        return None
+    seconds = float(value)
+    return seconds if isfinite(seconds) else None
+
+
+# 做什么：把音轨和画面各自的局部时间换到同一容器时间轴
+# 入参：容器元信息、音轨和画面的起始秒数
+# 返回：容器时长与从容器开始计算的两条轨道偏移
+def make_video_timing(metadata: dict, audio_start: float | None, video_start: float | None) -> VideoTiming:
+    origin = parse_media_seconds(metadata.get("start_time"))
+    if origin is None:
+        starts = [start for start in (audio_start, video_start) if start is not None]
+        origin = min(starts, default=0.0)
+    duration = parse_media_seconds(metadata.get("duration"))
+    audio_offset = 0.0 if audio_start is None else max(0.0, audio_start - origin)
+    video_offset = 0.0 if video_start is None else max(0.0, video_start - origin)
+    return VideoTiming(duration, audio_offset, video_offset)
+
+
+# 做什么：记录各轨道类型的第一个起始时间，与后续 FFmpeg 选轨一致
+# 入参：ffprobe 返回的轨道列表
+# 返回：类型到起点的映射；字段错误交给探测入口报告
+def first_track_starts(streams: list[dict]) -> dict[str, float | None]:
+    starts = {}
+    for stream in streams:
+        stream_type = stream["codec_type"]
+        if stream_type not in starts:
+            starts[stream_type] = parse_media_seconds(stream.get("start_time"))
+    return starts
+
+
+# 做什么：用 ffprobe 读取视频的时长、轨道类型和轨道起点
 # 入参：本地上传路径和按后缀选择的容器解析器
-# 返回：可选时长，部分 WebM 省略时长；无音轨或容器损坏时抛业务错误
-async def probe_video(path: str, demuxer: str) -> float | None:
+# 返回：可选时长和两条轨道的偏移；无音轨或容器损坏时抛业务错误
+async def probe_video(path: str, demuxer: str) -> VideoTiming:
     command = [
         require_video_tool(FFPROBE), *MEDIA_INPUT_OPTIONS, "-f", demuxer,
         "-show_entries", MEDIA_METADATA_FIELDS, "-of", "json", path,
@@ -116,16 +165,15 @@ async def probe_video(path: str, demuxer: str) -> float | None:
     output = await run_media_command(command, VIDEO_PROBE_FAILED_MESSAGE)
     try:
         metadata = json.loads(output)
-        stream_types = {stream["codec_type"] for stream in metadata["streams"]}
-        duration = metadata.get("format", {}).get("duration")
-        duration_seconds = float(duration) if duration not in (None, "N/A") else None
+        starts = first_track_starts(metadata["streams"])
+        timing = make_video_timing(metadata.get("format", {}), starts.get("audio"), starts.get("video"))
     except (KeyError, ValueError, TypeError) as error:
         raise KnowledgeUploadParseError(VIDEO_PROBE_FAILED_MESSAGE) from error
-    if "audio" not in stream_types:
+    if "audio" not in starts:
         raise KnowledgeUploadContentError(VIDEO_NO_AUDIO_MESSAGE)
-    if "video" not in stream_types:
+    if "video" not in starts:
         raise KnowledgeUploadParseError(VIDEO_PROBE_FAILED_MESSAGE)
-    return duration_seconds
+    return timing
 
 
 # 做什么：用 ffmpeg 抽取第一条音轨并转换为单声道 WAV
@@ -204,19 +252,14 @@ def iter_subtitles(model: "WhisperModel", audio_path: str) -> Generator[tuple[fl
             yield from ((offset + segment.start, offset + segment.end, segment.text) for segment in segments)
 
 
-# 做什么：按字幕分块并限制最终拼接的正文长度
-# 入参：带全局时间的字幕和视频时长
+# 做什么：按合流时间窗分块并限制最终拼接的正文长度
+# 入参：已经按时间排序的语音及画面正文
 # 返回：带时间轴的切片；无正文或正文超限时抛业务错误
-def collect_video_drafts(subtitles: Iterable[tuple[float, float, str]], duration: float | None) -> list[ChunkDraft]:
+def collect_video_drafts(timeline: list[TimedText]) -> list[ChunkDraft]:
     drafts: list[ChunkDraft] = []
     joined_length = -len(DRAFT_JOINER)
-    subtitle_number = 0
-    for start, end, text in subtitles:
-        if not text.strip():
-            continue
-        subtitle_number += 1
-        end = end if duration is None else min(end, max(start, duration))
-        pieces = make_video_drafts(subtitle_number, start, end, text)
+    for number, (start, end, text) in enumerate(timeline, start=1):
+        pieces = make_video_drafts(number, start, end, text)
         joined_length += sum(len(piece.content) + len(DRAFT_JOINER) for piece in pieces)
         if joined_length > DOCUMENT_CONTENT_LENGTH:
             raise KnowledgeUploadContentError(VIDEO_CONTENT_LIMIT_MESSAGE)
@@ -226,28 +269,48 @@ def collect_video_drafts(subtitles: Iterable[tuple[float, float, str]], duration
     return drafts
 
 
+# 做什么：保留字幕的起止时间，先限制传回进程外的原始文本长度
+# 入参：逐条原始字幕和容器时长
+# 返回：去掉空字幕的列表，过长时提前中止模型
+def collect_subtitles(subtitles: Iterable[TimedText], duration: float | None) -> list[TimedText]:
+    timeline: list[TimedText] = []
+    text_length = 0
+    for start, end, text in subtitles:
+        text = text.strip()
+        if not text:
+            continue
+        text_length += len(text)
+        if text_length > DOCUMENT_CONTENT_LENGTH:
+            raise KnowledgeUploadContentError(VIDEO_CONTENT_LIMIT_MESSAGE)
+        end = end if duration is None else min(end, max(start, duration))
+        timeline.append((start, end, text))
+    return timeline
+
+
 # 做什么：加载本地模型，运行逐窗转写并处理音轨异常
 # 入参：WAV 路径、可选视频时长以及模型位置
-# 返回：可入库切片及工作进程耗时；模型与转写错误各带明确文案
+# 返回：字幕时间轴及工作进程耗时；模型与转写错误各带明确文案
 def transcribe_audio(audio_path: str, duration: float | None, model_name: str, cache_dir: str) -> VideoTranscription:
     started_at = perf_counter()
     model = load_video_model(model_name, cache_dir)
     loaded_at = perf_counter()
     try:
         with closing(iter_subtitles(model, audio_path)) as subtitles:
-            drafts = collect_video_drafts(subtitles, duration)
+            timeline = collect_subtitles(subtitles, duration)
     except (EOFError, OSError, RuntimeError, TypeError, ValueError, wave.Error) as error:
         raise KnowledgeUploadParseError(VIDEO_TRANSCRIBE_FAILED_MESSAGE) from error
-    return VideoTranscription(drafts, (loaded_at - started_at) * MILLISECONDS_PER_SECOND,
+    return VideoTranscription(timeline, (loaded_at - started_at) * MILLISECONDS_PER_SECOND,
                               (perf_counter() - loaded_at) * MILLISECONDS_PER_SECOND, getpid())
 
 
-# 做什么：探测视频、抽音轨，然后在可终止的工作进程转写
+# 做什么：探测视频并识别画面，再抽音轨交给可终止的转写进程
 # 入参：视频原件临时路径、后缀和转写配置
-# 返回：字幕及加载计时；包括取消在内的退出路径都会清理音轨文件
-async def parse_video_in_worker(path: str, suffix: str, settings: Settings) -> VideoTranscription:
+# 返回：字幕、画面及各阶段计时；退出时清理音轨，帧字节只留在内存
+async def parse_video_in_worker(path: str, suffix: str, settings: Settings) -> tuple[VideoTranscription, VideoScreenText]:
     demuxer = VIDEO_DEMUXERS[suffix]
-    duration = await probe_video(path, demuxer)
+    timing = await probe_video(path, demuxer)
+    screen_duration = None if timing.duration is None else timing.duration - timing.video_offset
+    screen = await read_video_screen_text(require_video_tool(FFMPEG), path, demuxer, screen_duration, timing.video_offset)
     model_name = settings.knowledge_asr_model
     if settings.knowledge_asr_model_dir:
         model_name = str(project_path(settings.knowledge_asr_model_dir))
@@ -257,12 +320,43 @@ async def parse_video_in_worker(path: str, suffix: str, settings: Settings) -> V
         audio_path = audio_file.name
     try:
         await extract_video_audio(path, demuxer, audio_path)
-        return await to_process.run_sync(
-            transcribe_audio, audio_path, duration, model_name, cache_dir,
+        transcription = await to_process.run_sync(
+            transcribe_audio, audio_path, timing.duration, model_name, cache_dir,
             cancellable=True, limiter=None,
         )
     finally:
         Path(audio_path).unlink()
+    return align_transcription(transcription, timing), screen
+
+
+# 做什么：把 WAV 内的局部字幕时间移到容器时间轴，供画面合流
+# 入参：工作进程字幕及已探测到的音轨偏移
+# 返回：使用容器时钟的转写结果
+def align_transcription(transcription: VideoTranscription, timing: VideoTiming) -> VideoTranscription:
+    subtitles = []
+    for start, end, text in transcription.subtitles:
+        start += timing.audio_offset
+        end += timing.audio_offset
+        if timing.duration is not None:
+            end = min(end, max(start, timing.duration))
+        subtitles.append((start, end, text))
+    return replace(transcription, subtitles=subtitles)
+
+
+# 做什么：汇总音频和画面阶段耗时，交代失败或无文字的帧
+# 入参：排队时间、语音结果和画面结果
+# 返回：无；只记录计数，不记录识别出的文字
+def log_video_completion(queued_ms: float, transcription: VideoTranscription, screen: VideoScreenText) -> None:
+    if screen.skipped_frames:
+        logger.warning("视频画面 OCR 跳过失败帧 | skipped_frames=%s | frame_count=%s",
+                       screen.skipped_frames, screen.frame_count)
+    if not screen.frames:
+        logger.info("未识别到画面文字 | frame_count=%s | skipped_frames=%s", screen.frame_count, screen.skipped_frames)
+    logger.info("视频转写完成 | queued_ms=%.1f | load_ms=%.3f | transcribe_ms=%.1f | screen_text_ms=%.1f | "
+                "scene_count=%s | frame_count=%s | ocr_text_frames=%s | skipped_frames=%s | app_pid=%s | worker_pid=%s",
+                queued_ms, transcription.load_ms, transcription.transcribe_ms, screen.screen_text_ms,
+                screen.scene_count, screen.frame_count, len(screen.frames), screen.skipped_frames,
+                getpid(), transcription.worker_pid)
 
 
 # 做什么：在独立时间内排队，获得名额后再开始执行时钟
@@ -283,12 +377,12 @@ async def parse_video(path: str, suffix: str) -> list[ChunkDraft]:
     queued_ms = (perf_counter() - queued_at) * MILLISECONDS_PER_SECOND
     try:
         with fail_after(settings.document_video_parse_timeout_seconds):
-            transcription = await parse_video_in_worker(path, suffix, settings)
+            transcription, screen = await parse_video_in_worker(path, suffix, settings)
+            log_video_completion(queued_ms, transcription, screen)
+            timeline = merge_video_text(transcription.subtitles, screen.frames)
+            return collect_video_drafts(timeline)
     except TimeoutError as error:
         logger.warning("视频解析超时 | queued_ms=%.1f", queued_ms)
         raise KnowledgeUploadTimeoutError(VIDEO_PARSE_TIMEOUT_MESSAGE) from error
     finally:
         asr_limiter.release()
-    logger.info("视频转写完成 | queued_ms=%.1f | load_ms=%.3f | transcribe_ms=%.1f | app_pid=%s | worker_pid=%s",
-                queued_ms, transcription.load_ms, transcription.transcribe_ms, getpid(), transcription.worker_pid)
-    return transcription.drafts
