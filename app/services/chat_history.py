@@ -5,8 +5,9 @@ from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.core.chat import CHAT_TIMEZONE, ROLE_NAMES, STATUS_NAMES, MessageStatus
+from app.core.chat import CHAT_TIMEZONE, ROLE_NAMES, STATUS_NAMES, MessageRole, MessageStatus
 from app.core.chat_errors import ChatBusyError, ChatNotFoundError
+from app.models.agent import AgentRun
 from app.models.chat import ChatMessage, ChatSession
 from app.schemas.chat import (
     ChatClearResult, ChatDeleteResult, ChatMessageItem, ChatMessageReference, ChatPageQuery, ChatSessionItem,
@@ -196,15 +197,28 @@ def parse_references(raw: str | None) -> list[dict]:
 
 
 # 做什么：把内部数字角色和状态转换成前端可读的字符串
-# 入参：一条消息模型
+# 入参：一条消息模型和可空的工单编号
 # 返回：不含上游原始错误和其他用户资料的消息结构
-def public_message(message: ChatMessage) -> dict:
+def public_message(message: ChatMessage, agent_run_id: int | None = None) -> dict:
     return ChatMessageItem(
         id=message.id, request_id=message.request_id, role=ROLE_NAMES[message.role],
         content=message.content, status=STATUS_NAMES[message.status], model=message.model,
         finish_reason=message.finish_reason, error_code=message.error_code,
-        created_at=message.created_at, references=parse_references(message.references_json),
+        created_at=message.created_at, references=parse_references(message.references_json), agent_run_id=agent_run_id,
     ).model_dump(mode="json")
+
+
+# 做什么：一次取回当页助手消息关联的本人工单
+# 入参：当前数据库会话、归属编号和已加载的消息
+# 返回：助手消息编号到工单编号的映射，无助手消息时直接返回空映射
+def load_message_run_ids(db_session: Session, owner_id: int, messages: list[ChatMessage]) -> dict[int, int]:
+    assistant_ids = [message.id for message in messages if message.role == MessageRole.ASSISTANT]
+    if not assistant_ids:
+        return {}
+    statement = select(AgentRun.assistant_id, func.max(AgentRun.id)).where(
+        AgentRun.owner_id == owner_id, AgentRun.assistant_id.in_(assistant_ids),
+    ).group_by(AgentRun.assistant_id)
+    return dict(db_session.execute(statement).all())
 
 
 # 做什么：按消息编号倒序分页读取本人会话，当前页按时间正序展示
@@ -219,9 +233,9 @@ def list_messages(sessions: SessionFactory, user_id: int, session_id: int, pagin
         total = db_session.scalar(select(func.count()).select_from(ChatMessage).where(*conditions))
         message_query = select(ChatMessage).where(*conditions).order_by(ChatMessage.id.desc())
         message_query = message_query.offset((pagination.page - 1) * pagination.page_size).limit(pagination.page_size)
-        items = []
-        for message in reversed(list(db_session.scalars(message_query))):
-            items.append(public_message(message))
+        messages = list(db_session.scalars(message_query))
+        run_ids = load_message_run_ids(db_session, user_id, messages)
+        items = [public_message(message, run_ids.get(message.id)) for message in reversed(messages)]
         session_item = public_session(chat_session).model_dump(mode="json")
     return {"items": items, "total": total, "page": pagination.page,
             "page_size": pagination.page_size, "session": session_item}

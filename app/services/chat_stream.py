@@ -17,7 +17,8 @@ from app.llm.client import ModelChunk, SUPPORTED_FINISH_REASONS, stream_model
 from app.llm.tokens import estimate_text_tokens
 from app.rag.context import ReferenceBundle, collect_references, compose_question
 from app.schemas.chat import ContextMessage, ContextPlan, PreparedTurn, TurnResult
-from app.services.agent_pipeline import PipelineOutcome, run_pipeline_events
+from app.services.agent_draft import finalize_draft, open_draft
+from app.services.agent_pipeline import PipelineEvent, PipelineOutcome, run_pipeline_events
 from app.services.chat_context import load_context_plan
 from app.services.chat_budget import context_notice
 from app.services.chat_prewarm import PrewarmQueue, enqueue_prewarm
@@ -165,22 +166,42 @@ def mark_complete(result: TurnResult) -> None:
 
 
 # 做什么：对整个生成设置总时限，包含连接、重试、等待片段和上下文读取
-# 入参：会话工厂、生成上下文和可变结果
+# 入参：会话工厂、生成上下文、可变结果和组装中的工单
 # 返回：模型增量流；达到总时限抛 TimeoutError
-async def timed_events(sessions: SessionFactory, turn: PreparedTurn, result: TurnResult) -> AsyncIterator[str]:
-    events = model_events(sessions, turn, result)
+async def timed_events(
+    sessions: SessionFactory, turn: PreparedTurn, result: TurnResult, outcome: PipelineOutcome,
+) -> AsyncIterator[str]:
+    events = model_events(sessions, turn, result, outcome)
     async with asyncio.timeout(get_settings().llm_timeout_seconds), aclosing(events):
         async for event in events:
             yield event
 
 
+# 做什么：为主模型准备这轮引用与历史预算
+# 入参：会话工厂、轮次、生效库、工作背景和预置证据
+# 返回：引用结果与主模型的输入计划
+async def load_answer_context(
+    sessions: SessionFactory, turn: PreparedTurn, knowledge_base_ids: list[int], work_context: str,
+    outcome: PipelineOutcome,
+) -> tuple[ReferenceBundle, ContextPlan]:
+    bundle = await collect_references(
+        sessions, turn.user_id, knowledge_base_ids, turn.content,
+        reserved_tokens=estimate_text_tokens(work_context), include_artifacts=True, preset_hits=outcome.preset_hits,
+    )
+    if work_context:
+        return bundle, await run_in_threadpool(load_context_plan, sessions, turn, bundle, work_context)
+    return bundle, await run_in_threadpool(load_context_plan, sessions, turn, bundle)
+
+
 # 做什么：在打开模型前准备资料和历史，并显式清理两层迭代器
-# 入参：会话工厂、生成请求和可变结果
+# 入参：会话工厂、生成请求、可变结果与可选工单交接记录
 # 返回：模型事件流，提前关闭也会清理上游请求
-async def model_events(sessions: SessionFactory, turn: PreparedTurn, result: TurnResult) -> AsyncIterator[str]:
+async def model_events(
+    sessions: SessionFactory, turn: PreparedTurn, result: TurnResult, outcome: PipelineOutcome | None = None,
+) -> AsyncIterator[str]:
     work_context = await run_in_threadpool(load_work_context, sessions, turn.user_id, plan_today())
     knowledge_base_ids = await resolve_turn_knowledge_base_ids(sessions, turn)
-    outcome = PipelineOutcome()
+    outcome = outcome if outcome is not None else PipelineOutcome()
     use_pipeline = turn.plan_project_id is not None and get_settings().agent_pipeline_enabled
     if use_pipeline:
         async with aclosing(run_pipeline_events(sessions, turn, knowledge_base_ids, outcome)) as pipeline:
@@ -188,18 +209,14 @@ async def model_events(sessions: SessionFactory, turn: PreparedTurn, result: Tur
                 yield encode_event(name, payload)
     if outcome.reason == NO_LIBRARY:
         knowledge_base_ids = []
-    bundle = await collect_references(
-        sessions, turn.user_id, knowledge_base_ids, turn.content,
-        reserved_tokens=estimate_text_tokens(work_context), include_artifacts=True,
-        preset_hits=outcome.preset_hits,
-    )
-    if work_context:
-        plan = await run_in_threadpool(load_context_plan, sessions, turn, bundle, work_context)
-    else:
-        plan = await run_in_threadpool(load_context_plan, sessions, turn, bundle)
+    bundle, plan = await load_answer_context(sessions, turn, knowledge_base_ids, work_context, outcome)
     log_references(turn, bundle, knowledge_base_ids, len(plan.work_context), outcome)
     for event in reference_events(bundle, plan, result, use_pipeline):
         yield event
+    if use_pipeline and outcome.pending_close:
+        draft_frame = await open_draft(sessions, turn, outcome)
+        if draft_frame is not None:
+            yield encode_event(draft_frame[0], draft_frame[1])
     question = compose_question(bundle.block, turn.content, reason=bundle.reason, work_context=plan.work_context)
     async with aclosing(answer_events(sessions, turn, result, plan.messages, question)) as events:
         async for event in events:
@@ -283,6 +300,26 @@ async def persist_result(sessions: SessionFactory, turn: PreparedTurn, result: T
         return None
 
 
+# 做什么：关闭上游并依次保存对话结果、起草工序和工单
+# 入参：会话工厂、轮次、生成结果、上游流、工单和生成起始时间
+# 返回：原有保存标记和已持久化的编排事件
+async def finish_stream(
+    sessions: SessionFactory, turn: PreparedTurn, result: TurnResult,
+    events: AsyncIterator[str], outcome: PipelineOutcome, started_at: float,
+) -> tuple[bool | None, list[PipelineEvent]]:
+    # 即使上游关闭抛出取消异常，仍先保存正文，再为起草收尾。
+    try:
+        await close_stream(events, turn, "response_events")
+    finally:
+        saved = await persist_result(sessions, turn, result)
+        log_generation(turn, result, started_at)
+        draft_events = []
+        if outcome.pending_close:
+            with CancelScope(shield=True):
+                draft_events = await run_in_threadpool(finalize_draft, sessions, turn, result, saved, outcome)
+    return saved, draft_events
+
+
 # 做什么：统一编排流事件，只有数据库保存成功后才发送 completed
 # 入参：会话工厂和已经接收的问题上下文
 # 返回：started/delta/completed/error/interrupted 流，取消时保存部分回答并重新抛取消
@@ -290,7 +327,8 @@ async def stream_turn(sessions: SessionFactory, turn: PreparedTurn, prewarm_queu
     started_at = monotonic()
     result = TurnResult(status=MessageStatus.INTERRUPTED, error_code="client_disconnected")
     error_message = "生成已中断"
-    events = timed_events(sessions, turn, result)
+    outcome = PipelineOutcome()
+    events = timed_events(sessions, turn, result, outcome)
     try:
         yield encode_event("started", {"request_id": turn.request_id, "assistant_id": turn.assistant_id})
         async for event in events:
@@ -310,12 +348,9 @@ async def stream_turn(sessions: SessionFactory, turn: PreparedTurn, prewarm_queu
         logger.exception("流式生成异常 | session_id=%s | request_id=%s | error_type=%s",
                          turn.session_id, turn.request_id, type(error).__name__)
     finally:
-        # 清理和持久化独立收尾，即使上游关闭抛出取消异常，也必须尝试保存正文。
-        try:
-            await close_stream(events, turn, "response_events")
-        finally:
-            saved = await persist_result(sessions, turn, result)
-            log_generation(turn, result, started_at)
+        saved, draft_events = await finish_stream(sessions, turn, result, events, outcome, started_at)
+    for name, payload in draft_events:
+        yield encode_event(name, payload)
     yield await final_event(sessions, turn, result, saved, error_message, prewarm_queue)
 
 

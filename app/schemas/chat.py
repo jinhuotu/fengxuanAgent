@@ -90,6 +90,7 @@ class ChatMessageItem(BaseModel):
     error_code: str | None
     created_at: datetime
     references: list[ChatMessageReference] = Field(default_factory=list)
+    agent_run_id: int | None = None
 
 
 class PreparedTurn(BaseModel):

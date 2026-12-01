@@ -10,14 +10,14 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.requests import ClientDisconnect
 
-from app.core.agent import EMPTY_EVIDENCE, AgentRunStatus, AgentStepStatus
+from app.core.agent import DRAFT_FAILED, DRAFT_UNARCHIVED, EMPTY_EVIDENCE, AgentRunStatus, AgentStepStatus
 from app.core.config import get_settings
 from app.core.security import create_access_token
 from app.llm import brief
 from app.models.agent import AgentRun
-from app.models.plan import PlanProject
+from app.models.plan import PlanArtifact, PlanProject
 from app.rag import retrieval
-from app.services import agent_pipeline, agent_runs, chat_stream
+from app.services import agent_pipeline, agent_runs, chat_stream, plan_artifacts
 from app.services.chat_turns import prepare_turn
 from app.utils.sse import ClosingStreamingResponse
 from tests.chat_support import file_chat_sessions, history_items
@@ -26,7 +26,7 @@ from tests.test_chat_knowledge import (
     new_session, search_stub, submit_question,
 )
 from tests.test_chat_multi_base import SECOND_BASE_ID, linked_plan, select_plan
-from tests.test_chat_stream import unused_receive
+from tests.test_chat_stream import broken_model, unused_receive
 
 QUESTIONS = [{"question": "窑炉怎样升温？", "query": "分段升温"},
              {"question": "如何记录温度？", "query": "温度 记录"}]
@@ -74,6 +74,14 @@ def replay(client, events):
     return response.json()["data"]
 
 
+# 做什么：统计当前隔离库中用户可见的成果
+# 入参：隔离数据库会话工厂
+# 返回：未软删除的成果数
+def artifact_count(sessions):
+    with sessions() as db_session:
+        return db_session.scalar(select(func.count()).select_from(PlanArtifact).where(PlanArtifact.is_deleted == 0))
+
+
 # 做什么：验证没有选择计划时连取材模型和工单写入都不触发
 # 入参：客户端、隔离库和两个模型替身
 # 返回：无；发现编排事件或工单时失败
@@ -92,29 +100,41 @@ def test_pipeline_events_and_storage_match(rag_client, planned_session, brief_mo
     events = submit_question(rag_client, planned_session)
     assert [name for name, _ in events] == [
         "started", "agent_run", "agent_step", "agent_step", "agent_step", "agent_tool",
-        "agent_tool", "agent_step", "agent_done", "references", "delta", "completed",
+        "agent_tool", "agent_step", "references", "agent_step", "delta", "agent_step", "agent_done", "completed",
     ]
     steps = [payload for name, payload in events if name == "agent_step"]
-    assert [(step["seq"], step["status"]) for step in steps] == [(1, "running"), (1, "ok"), (2, "running"), (2, "ok")]
+    assert [(step["seq"], step["status"]) for step in steps] == [
+        (1, "running"), (1, "ok"), (2, "running"), (2, "ok"), (3, "running"), (3, "ok"),
+    ]
+    assert [step["artifact_id"] for step in steps[:-1]] == [None] * 5
     detail = replay(rag_client, events)
     run = detail["run"]
     assert {step["step_id"] for step in steps} == {step["id"] for step in detail["steps"]}
     assert set(dict(events)["agent_run"]) == {"run_id", "kind", "project_id", "project_title", "step_total"}
+    assert dict(events)["agent_run"]["step_total"] == 3
     done = dict(events)["agent_done"]
     assert run["status"] == done["status"] == AgentRunStatus.SUCCEEDED
-    assert run["step_count"] == done["step_count"] == 2
+    assert run["step_count"] == done["step_count"] == 3
     assert run["evidence_count"] == done["evidence_count"] == len(dict(events)["references"]["items"]) == 1
     assert json.loads(run["scope_bases"]) == [SECOND_BASE_ID, OWN_BASE_ID]
-    for stored_call, event in zip(detail["tool_calls"], [payload for name, payload in events if name == "agent_tool"], strict=True):
-        assert (stored_call["step_id"], stored_call["elapsed_ms"], stored_call["result_count"]) == (
-            event["step_id"], event["elapsed_ms"], event["count"],
-        )
+    assert_tool_calls_match(detail["tool_calls"], events)
     assert json.loads(detail["steps"][0]["detail"]) == QUESTIONS
     assert {key: run[key] for key in MODEL_USAGE} == MODEL_USAGE
     assert {key: detail["steps"][0][key] for key in MODEL_USAGE} == MODEL_USAGE
     assert [call.args[3] for call in search_stub.call_args_list] == [question["query"] for question in QUESTIONS]
     assert "[1]" in recorded_generation[1][0][-1]["content"]
     assert brief_model.call_args.args[1]["messages"][0]["content"] == brief.BRIEF_PROMPT
+
+
+# 做什么：比较工具事件和回放记录是否同源
+# 入参：按编号排列的工具调用记录和 SSE 事件
+# 返回：无；计数、编号或耗时有差异时断言失败
+def assert_tool_calls_match(stored_calls, events):
+    tool_frames = [payload for name, payload in events if name == "agent_tool"]
+    for stored_call, event in zip(stored_calls, tool_frames, strict=True):
+        assert (stored_call["step_id"], stored_call["elapsed_ms"], stored_call["result_count"]) == (
+            event["step_id"], event["elapsed_ms"], event["count"],
+        )
 
 
 # 做什么：验证取材协议错误或模型故障时使用固定三段式
@@ -222,13 +242,18 @@ async def stalled_brief(plan_title, plan_description, tasks, artifacts, question
 # 做什么：核对超时只保留已开启的工序，之后继续原对话
 # 入参：已选计划和替身生成、检索
 # 返回：无；超时后仍在运行或创建了第二个工序时失败
-def test_pipeline_timeout_leaves_no_running_steps(rag_client, planned_session, search_stub, recorded_generation, monkeypatch):
+def test_pipeline_timeout_leaves_no_running_steps(
+    rag_client, planned_session, file_chat_sessions, search_stub, recorded_generation, monkeypatch,
+):
     monkeypatch.setattr(agent_pipeline, "request_brief", stalled_brief)
     monkeypatch.setattr(get_settings(), "agent_pipeline_timeout_ms", 750)
     events = submit_question(rag_client, planned_session)
     detail = replay(rag_client, events)
     assert (detail["run"]["status"], detail["run"]["degrade_reason"]) == (AgentRunStatus.DEGRADED, "timeout")
     assert [step["status"] for step in detail["steps"]] == [AgentStepStatus.FAILED]
+    names = [name for name, _ in events]
+    assert names.count("agent_step") == 2 and names.index("agent_done") < names.index("delta")
+    assert dict(events)["agent_done"]["artifact_id"] is None and artifact_count(file_chat_sessions) == 0
     assert events[-1][0] == "completed"
     assert search_stub.call_args.args[3] == QUESTION
 
@@ -285,7 +310,7 @@ def test_replay_endpoint_only_exposes_owner(rag_client, planned_session, brief_m
     events = submit_question(rag_client, planned_session)
     detail = replay(rag_client, events)
     run_id = detail["run"]["id"]
-    assert [step["seq"] for step in detail["steps"]] == [1, 2]
+    assert [step["seq"] for step in detail["steps"]] == [1, 2, 3]
     assert "error_code" not in detail["run"]
     foreign_headers = {"Authorization": f"Bearer {create_access_token(OTHER_USER_ID)}"}
     foreign = rag_client.get(f"/chat/runs/{run_id}", headers=foreign_headers)
@@ -307,6 +332,9 @@ def test_zero_hits_keeps_empty_notice_and_degrades(rag_client, planned_session, 
     assert detail["run"]["evidence_count"] == dict(events)["agent_done"]["evidence_count"] == 0
     assert detail["steps"][1]["status"] == AgentStepStatus.SUCCEEDED
     assert detail["steps"][1]["summary"] == "取证完成：未命中资料"
+    assert dict(events)["agent_done"]["step_count"] == 3
+    assert detail["steps"][2]["artifact_id"] == dict(events)["agent_done"]["artifact_id"]
+    assert detail["steps"][2]["artifact_id"] is not None
 
 
 # 做什么：验证编排按计划多库检索时引用编号连续，不只依赖关闭编排后的路径
@@ -333,3 +361,35 @@ def test_pipeline_multi_base_reference_numbering(rag_client, planned_session, br
     assert {item["chunk_id"] for item in items} == {first["chunk_id"], 19}
     assert set(scopes) == {(SECOND_BASE_ID, OWN_BASE_ID)}
     assert all(mark in recorded_generation[1][0][-1]["content"] for mark in ("[1]", "[2]"))
+
+
+# 做什么：验证主模型失败后先结束起草和工单，再沿用对话错误事件
+# 入参：已选计划的会话、隔离库、检索替身和故障模型
+# 返回：无；出现存档或错误终态时断言失败
+def test_draft_model_failure_keeps_error_event(
+    rag_client, planned_session, file_chat_sessions, brief_model, search_stub, monkeypatch,
+):
+    monkeypatch.setattr(chat_stream, "stream_model", broken_model)
+    events = submit_question(rag_client, planned_session)
+    assert [name for name, _ in events[-3:]] == ["agent_step", "agent_done", "error"]
+    step, done = events[-3][1], events[-2][1]
+    assert (step["seq"], step["status"], step["summary"]) == (3, "failed", DRAFT_FAILED)
+    assert done["status"] == AgentRunStatus.FAILED and done["step_count"] == 3
+    assert step["artifact_id"] is None and done["artifact_id"] is None
+    assert artifact_count(file_chat_sessions) == 0 and "completed" not in dict(events)
+
+
+# 做什么：核对成果超长只跳过存档，回答和起草仍完成
+# 入参：已选计划的会话、隔离库、替身及长度限制
+# 返回：无；回答被改为失败、生成了超长成果或摘要错误时断言失败
+def test_long_draft_completes_without_archive(
+    rag_client, planned_session, file_chat_sessions, brief_model, search_stub, recorded_generation, monkeypatch,
+):
+    monkeypatch.setattr(plan_artifacts, "ARTIFACT_CONTENT_LENGTH", 1)
+    events = submit_question(rag_client, planned_session)
+    step, done = events[-3][1], events[-2][1]
+    content = dict(events)["delta"]["content"]
+    assert step["summary"] == DRAFT_UNARCHIVED.format(characters=len(content)) and step["status"] == "ok"
+    assert step["artifact_id"] is None and done["artifact_id"] is None
+    assert done["status"] == AgentRunStatus.SUCCEEDED and events[-1][0] == "completed"
+    assert artifact_count(file_chat_sessions) == 0

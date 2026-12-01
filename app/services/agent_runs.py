@@ -58,21 +58,43 @@ def start_step(
 
 # 做什么：结束运行中的工序并保存其摘要、产物和用量
 # 入参：会话工厂、工序编号、状态及可选结果字段
-# 返回：无；工序已结束时保留第一次结果，写库异常向上传递
+# 返回：是否成功结束工序；工序已结束时保留第一次结果
 def finish_step(
     sessions: SessionFactory, step_id: int, status: AgentStepStatus, summary: str | None = None,
     detail: str | None = None, elapsed_ms: int | None = None, error_code: int | None = None, *,
-    prompt_tokens: int | None = None, completion_tokens: int | None = None,
-) -> None:
+    prompt_tokens: int | None = None, completion_tokens: int | None = None, artifact_id: int | None = None,
+) -> bool:
     _check_detail(detail)
     values = dict(status=status, summary=summary, elapsed_ms=elapsed_ms, error_code=error_code,
-                  prompt_tokens=prompt_tokens, completion_tokens=completion_tokens)
+                  prompt_tokens=prompt_tokens, completion_tokens=completion_tokens, artifact_id=artifact_id)
     if detail is not None:
         values["detail"] = detail
     with sessions.begin() as db_session:
-        db_session.execute(update(AgentStep).where(
+        changed = db_session.execute(update(AgentStep).where(
             AgentStep.id == step_id, AgentStep.status == AgentStepStatus.RUNNING,
         ).values(values))
+        return bool(changed.rowcount)
+
+
+# 做什么：在存档提交后，把成果编号和成功摘要一起写回工序
+# 入参：会话工厂、已由当前调用方结束的工序、成果编号和存档摘要
+# 返回：无；写入失败向上传递，由存档调用方收尾
+def link_step_artifact(sessions: SessionFactory, step_id: int, artifact_id: int, summary: str) -> None:
+    with sessions.begin() as db_session:
+        statement = update(AgentStep).where(
+            AgentStep.id == step_id, AgentStep.status == AgentStepStatus.SUCCEEDED,
+            AgentStep.artifact_id.is_(None),
+        ).values(artifact_id=artifact_id, summary=summary)
+        if not db_session.execute(statement).rowcount:
+            raise AgentRunNotFoundError()
+
+
+# 做什么：核对一次存档关联是否已经提交
+# 入参：会话工厂、工序编号和本次创建的成果编号
+# 返回：工序已关联该成果时为真；数据库错误向上传递
+def step_links_artifact(sessions: SessionFactory, step_id: int, artifact_id: int) -> bool:
+    with sessions() as db_session:
+        return db_session.scalar(select(AgentStep.artifact_id).where(AgentStep.id == step_id)) == artifact_id
 
 
 # 做什么：记录一次工具调用的实际结果
@@ -96,17 +118,20 @@ def record_tool_call(
 # 新手注意：给更新加上运行中条件，像给工单盖终止章，第二次盖章不会覆盖第一次的结论。
 # 做什么：只有工单仍在运行时才保存终态与统计
 # 入参：会话工厂、工单编号、终态、降级原因与可选统计
-# 返回：无；重复收尾安全，数据库异常向上传递
+# 返回：实际工序数；工单已结束或不存在时返回 None，数据库异常向上传递
 def finish_run(
     sessions: SessionFactory, run_id: int, status: AgentRunStatus, degrade_reason: str | None = None,
     evidence_count: int = 0, elapsed_ms: int | None = None, prompt_tokens: int | None = None,
     completion_tokens: int | None = None, error_code: int | None = None,
-) -> None:
+) -> int | None:
     with sessions.begin() as db_session:
-        db_session.execute(update(AgentRun).where(
+        changed = db_session.execute(update(AgentRun).where(
             AgentRun.id == run_id, AgentRun.status == AgentRunStatus.RUNNING,
         ).values(status=status, degrade_reason=degrade_reason, evidence_count=evidence_count, elapsed_ms=elapsed_ms,
                  prompt_tokens=prompt_tokens, completion_tokens=completion_tokens, error_code=error_code))
+        if not changed.rowcount:
+            return None
+        return db_session.scalar(select(AgentRun.step_count).where(AgentRun.id == run_id))
 
 
 # 做什么：将记录复制为公开字段，不暴露内部错误编号

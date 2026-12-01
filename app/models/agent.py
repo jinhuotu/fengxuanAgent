@@ -59,6 +59,7 @@ class AgentStep(Base):
     attempt: Mapped[int] = mapped_column(STATUS_TYPE, server_default="1", comment="尝试次数，从一开始")
     summary: Mapped[str | None] = mapped_column(String(500), comment="面向用户的简短摘要，无资料正文")
     detail: Mapped[str | None] = mapped_column(DETAIL_TYPE, comment="结构化产物的 JSON 文本，最多八千字符")
+    artifact_id: Mapped[int | None] = mapped_column(BigInteger, comment="自动存档的成果编号，无成果为空")
     elapsed_ms: Mapped[int | None] = mapped_column(Integer, comment="工序耗时，单位毫秒")
     prompt_tokens: Mapped[int | None] = mapped_column(Integer, comment="工序模型输入令牌数")
     completion_tokens: Mapped[int | None] = mapped_column(Integer, comment="工序模型输出令牌数")

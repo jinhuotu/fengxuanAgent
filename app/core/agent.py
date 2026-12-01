@@ -2,9 +2,11 @@
 from enum import IntEnum
 
 MILLISECONDS_PER_SECOND = 1000
-AGENT_STEP_TOTAL = 2
+AGENT_STEP_TOTAL = 3
+PIPELINE_STEP_SHARE = 2
 BRIEF_SEQUENCE = 1
 RETRIEVE_SEQUENCE = 2
+DRAFT_SEQUENCE = 3
 BRIEF_QUESTION_LIMIT = 3
 BRIEF_QUERY_LENGTH = 30
 BRIEF_INPUT_LENGTH = 4000
@@ -26,6 +28,11 @@ RETRIEVAL_FAILED = "retrieval_failed"
 EMPTY_EVIDENCE = "empty_evidence"
 PIPELINE_TIMEOUT = "timeout"
 FIRST_ATTEMPT = 1
+DRAFT_SUCCEEDED = "起草完成：{characters} 字"
+DRAFT_ARCHIVED = "起草完成：{characters} 字，已存档为成果"
+DRAFT_UNARCHIVED = "起草完成：{characters} 字，未存档"
+DRAFT_FAILED = "起草未完成"
+DRAFT_INTERRUPTED = "起草中断"
 
 
 class AgentRunKind(IntEnum):

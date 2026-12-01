@@ -6,7 +6,7 @@ from app.core.chat import MessageRole, MessageStatus
 from app.core.chat_errors import ChatRequestNotFoundError, ChatRetryNotAllowedError
 from app.models.chat import ChatMessage, ChatSession
 from app.schemas.chat import ChatRequestResult
-from app.services.chat_history import SessionFactory, owned_session, public_message, recover_expired
+from app.services.chat_history import SessionFactory, load_message_run_ids, owned_session, public_message, recover_expired
 
 REQUEST_MESSAGE_COUNT = 2
 RETRYABLE_MESSAGE_STATUSES = {MessageStatus.FAILED, MessageStatus.INTERRUPTED}
@@ -51,8 +51,9 @@ def get_request_result(sessions: SessionFactory, user_id: int, session_id: int, 
         recover_expired(db_session, chat_session)
         db_session.flush()
         question, answer = request_messages(db_session, session_id, request_id)
+        run_ids = load_message_run_ids(db_session, user_id, [answer])
         return ChatRequestResult(
-            request_id=request_id, question=public_message(question), answer=public_message(answer),
+            request_id=request_id, question=public_message(question), answer=public_message(answer, run_ids.get(answer.id)),
             session_busy=bool(chat_session.active_request_id),
             can_retry=request_can_retry(db_session, chat_session, question, answer),
             history_version=chat_session.history_version, active_request_id=chat_session.active_request_id,

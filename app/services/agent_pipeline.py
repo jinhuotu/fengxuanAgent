@@ -4,13 +4,14 @@ import json
 from collections.abc import AsyncIterator, Coroutine
 from dataclasses import dataclass, field
 from time import monotonic
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from anyio import CancelScope
 
 from app.core.agent import (
     AGENT_STEP_TOTAL, BRIEF_INVALID, BRIEF_SEQUENCE, BRIEF_UNAVAILABLE, EMPTY_EVIDENCE, FIRST_ATTEMPT,
-    MILLISECONDS_PER_SECOND, NO_LIBRARY, PIPELINE_TIMEOUT, RETRIEVAL_FAILED, RETRIEVE_SEQUENCE, STEP_EVENT_STATUS,
+    MILLISECONDS_PER_SECOND, NO_LIBRARY, PIPELINE_STEP_SHARE, PIPELINE_TIMEOUT, RETRIEVAL_FAILED, RETRIEVE_SEQUENCE,
+    STEP_EVENT_STATUS,
     AgentRole, AgentRunKind, AgentRunStatus, AgentStepStatus,
 )
 from app.core.config import get_settings
@@ -24,6 +25,9 @@ from app.services.agent_retrieve import ToolCall, collect_evidence
 from app.services.agent_runs import finish_run, finish_step, record_tool_call, start_run, start_step
 from app.services.chat_history import SessionFactory
 
+if TYPE_CHECKING:
+    from app.services.agent_draft import DraftSpan
+
 logger = get_logger(__name__)
 PipelineEvent = tuple[str, dict]
 
@@ -34,6 +38,12 @@ class PipelineOutcome:
     preset_hits: list[dict] | None = None
     degraded: bool = False
     reason: str | None = None
+    pending_close: bool = False
+    run_started_at: float = 0.0
+    evidence_count: int = 0
+    project_title: str = ""
+    draft: "DraftSpan | None" = None
+    brief_usage: ModelUsage | None = None
 
 
 @dataclass(frozen=True)
@@ -54,7 +64,6 @@ class PipelineProgress:
     events: asyncio.Queue[PipelineEvent | None] = field(default_factory=asyncio.Queue)
     started_at: float = field(default_factory=monotonic)
     active_step: ActiveStep | None = None
-    step_count: int = 0
     usage: ModelUsage | None = None
     pending_write: asyncio.Task[None] | None = None
     finished: bool = False
@@ -94,6 +103,7 @@ async def open_run(progress: PipelineProgress, project_title: str) -> None:
         turn.assistant_id, turn.plan_project_id, project_title, progress.base_ids,
     )
     progress.outcome.run_id = run_id
+    progress.outcome.project_title = project_title
     progress.events.put_nowait(("agent_run", {
         "run_id": run_id, "kind": AgentRunKind.REPORT, "project_id": turn.plan_project_id,
         "project_title": project_title, "step_total": AGENT_STEP_TOTAL,
@@ -105,7 +115,7 @@ async def open_run(progress: PipelineProgress, project_title: str) -> None:
 # 返回：可以直接序列化的工序事件载荷
 def step_event(run_id: int, step: ActiveStep, status: AgentStepStatus) -> dict:
     return {"run_id": run_id, "step_id": step.step_id, "seq": step.seq, "role": step.role,
-            "status": STEP_EVENT_STATUS[status], "attempt": FIRST_ATTEMPT}
+            "status": STEP_EVENT_STATUS[status], "attempt": FIRST_ATTEMPT, "artifact_id": None}
 
 
 # 做什么：提交一道工序，并发出它开始运行的事件
@@ -117,7 +127,6 @@ async def open_step(progress: PipelineProgress, seq: int, role: AgentRole) -> No
     step_id = await asyncio.to_thread(start_step, progress.sessions, run_id, progress.turn.user_id, seq, role)
     step = ActiveStep(step_id, seq, role, started_at)
     progress.active_step = step
-    progress.step_count += 1
     progress.events.put_nowait(("agent_step", step_event(run_id, step, AgentStepStatus.RUNNING)))
 
 
@@ -233,26 +242,50 @@ async def execute_steps(progress: PipelineProgress) -> tuple[list[dict] | None, 
     return await retrieve(progress, questions, reason)
 
 
-# 做什么：提交工单终态，交付证据并发送最后一个编排事件
-# 入参：编排进度、终态、降级原因与可选证据
-# 返回：无；有工单时先提交，写库失败时不交付预置证据
-async def close_run(
-    progress: PipelineProgress, status: AgentRunStatus, reason: str | None, hits: list[dict] | None = None,
-) -> None:
+# 做什么：按公开契约构造工单终态事件
+# 入参：已保存的工单终态、统计及可选成果编号
+# 返回：终态事件名及其载荷
+def run_done_event(
+    run_id: int, status: AgentRunStatus, reason: str | None, elapsed_ms: int,
+    step_count: int, evidence_count: int, artifact_id: int | None = None,
+) -> PipelineEvent:
+    return "agent_done", {
+        "run_id": run_id, "status": status, "degrade_reason": reason, "elapsed_ms": elapsed_ms,
+        "step_count": step_count, "evidence_count": evidence_count, "artifact_id": artifact_id,
+    }
+
+
+# 做什么：编排早退时提交工单终态并发送完成事件
+# 入参：编排进度、终态与降级原因
+# 返回：无；写库异常交给编排清理处记录
+async def close_run(progress: PipelineProgress, status: AgentRunStatus, reason: str | None) -> None:
     run_id = progress.outcome.run_id
-    elapsed_ms = elapsed_since(progress.started_at)
-    evidence_count = len(hits or [])
-    usage = progress.usage
-    if run_id is not None:
-        await asyncio.to_thread(finish_run, progress.sessions, run_id, status, reason, evidence_count, elapsed_ms,
-                                usage.prompt_tokens if usage else None, usage.completion_tokens if usage else None)
-        progress.events.put_nowait(("agent_done", {
-            "run_id": run_id, "status": status, "degrade_reason": reason, "elapsed_ms": elapsed_ms,
-            "step_count": progress.step_count, "evidence_count": evidence_count,
-        }))
-    progress.outcome.preset_hits = hits
-    progress.outcome.reason = reason
-    progress.outcome.degraded = status != AgentRunStatus.SUCCEEDED
+    if run_id is None:
+        progress.finished = True
+        return
+    elapsed_ms, usage = elapsed_since(progress.started_at), progress.usage
+    step_count = await asyncio.to_thread(
+        finish_run, progress.sessions, run_id, status, reason, elapsed_ms=elapsed_ms,
+        prompt_tokens=usage.prompt_tokens if usage else None, completion_tokens=usage.completion_tokens if usage else None,
+    )
+    progress.finished = True
+    if step_count is not None:
+        progress.events.put_nowait(run_done_event(run_id, status, reason, elapsed_ms, step_count, 0))
+
+
+# 做什么：把正常完成取材和检索的工单交给对话流收尾
+# 入参：编排进度、预置证据及可能存在的降级原因
+# 返回：无；工单继续运行，保存起草收尾所需的统计
+def hand_off_run(progress: PipelineProgress, hits: list[dict] | None, reason: str | None) -> None:
+    outcome = progress.outcome
+    outcome.preset_hits = hits
+    outcome.reason = reason
+    outcome.degraded = reason is not None
+    outcome.pending_close = True
+    outcome.run_started_at = progress.started_at
+    outcome.evidence_count = len(hits or [])
+    outcome.brief_usage = progress.usage
+    # 这里完成的是取材与检索的执行任务，工单终态由对话流保存。
     progress.finished = True
 
 
@@ -302,7 +335,8 @@ def pipeline_timeout_seconds() -> float:
     requested = settings.agent_pipeline_timeout_ms / MILLISECONDS_PER_SECOND
     if requested < settings.llm_timeout_seconds:
         return requested
-    return settings.llm_timeout_seconds / AGENT_STEP_TOTAL
+    # 编排段仍是两道工序，起草沿用主回答时限。
+    return settings.llm_timeout_seconds / PIPELINE_STEP_SHARE
 
 
 # 做什么：执行有限时的编排，将错误转换为原检索可以接管的结果
@@ -313,8 +347,7 @@ async def run_pipeline(progress: PipelineProgress) -> None:
     try:
         async with asyncio.timeout(pipeline_timeout_seconds()):
             hits, reason = await execute_steps(progress)
-        status = AgentRunStatus.DEGRADED if reason else AgentRunStatus.SUCCEEDED
-        await commit(progress, close_run(progress, status, reason, hits))
+        hand_off_run(progress, hits, reason)
     except TimeoutError:
         status, reason = AgentRunStatus.DEGRADED, PIPELINE_TIMEOUT
     except asyncio.CancelledError:
