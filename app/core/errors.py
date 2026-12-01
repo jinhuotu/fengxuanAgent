@@ -45,6 +45,7 @@ CODE_PLAN_STUDY_ITEM_NOT_FOUND = 6005
 CODE_PLAN_DATE_RANGE = 6006
 CODE_PLAN_ARTIFACT_NOT_FOUND = 6007
 CODE_PLAN_ARTIFACT_VERSION_NOT_FOUND = 6008
+CODE_AGENT_RUN_NOT_FOUND = 7001
 CODE_INTERNAL_ERROR = 5000
 
 DEFAULT_HTTP_STATUS = 400
@@ -359,6 +360,15 @@ class PlanArtifactVersionNotFoundError(BusinessError):
     code = CODE_PLAN_ARTIFACT_VERSION_NOT_FOUND
     http_status = 404
     message = "成果版本不存在"
+
+
+# 做什么：统一处理不可见或不存在的编排工单
+# 入参：无，使用公开文案
+# 返回：由全局处理器转成 404/7001
+class AgentRunNotFoundError(BusinessError):
+    code = CODE_AGENT_RUN_NOT_FOUND
+    http_status = 404
+    message = "编排记录不存在"
 
 
 # 做什么：为 FastAPI 注册统一异常处理器

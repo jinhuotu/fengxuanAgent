@@ -177,14 +177,20 @@ def _fetch_artifact_hits(sessions: sessionmaker[Session], owner_id: int, questio
 
 
 # 做什么：合并文档和成果命中，按同一预算输出完整引用
-# 入参：会话工厂、当前用户、可空库编号序列、原问题、预留预算和成果开关
+# 入参：会话工厂、当前用户、可空库编号序列、原问题、预留预算、成果开关和可选预置证据
 # 返回：引用块及两路命中统计，降级原因由文档查询决定
 async def collect_references(
     sessions: sessionmaker[Session], owner_id: int, knowledge_base_ids: Sequence[int] | None, question: str, *,
     reserved_tokens: int = 0, include_artifacts: bool = True,
+    preset_hits: Sequence[Mapping[str, Any]] | None = None,
 ) -> ReferenceBundle:
     started_at = monotonic()
-    result, reason = await _document_references(sessions, owner_id, knowledge_base_ids, question)
+    if preset_hits is None:
+        result, reason = await _document_references(sessions, owner_id, knowledge_base_ids, question)
+    else:
+        result = retrieval.RelevantSearchResult(hits=list(preset_hits), candidates=len(preset_hits), dropped=0)
+        # 新手注意：编排是按计划查过库的，零证据也要说明没查到资料，否则模型会无依据作答。
+        reason = "empty" if not preset_hits and knowledge_base_ids else None
     settings = get_settings()
     artifacts = []
     if include_artifacts:

@@ -9,13 +9,15 @@ from time import monotonic
 from anyio import CancelScope
 from starlette.concurrency import run_in_threadpool
 
+from app.core.agent import NO_LIBRARY
 from app.core.chat import CHAT_STREAM_HEARTBEAT_SECONDS, MessageStatus
 from app.core.chat_errors import MODEL_EVENT_CODES, ModelUnavailableError, ModelTimeoutError, ModelProtocolError
 from app.core.config import get_settings
 from app.llm.client import ModelChunk, SUPPORTED_FINISH_REASONS, stream_model
 from app.llm.tokens import estimate_text_tokens
 from app.rag.context import ReferenceBundle, collect_references, compose_question
-from app.schemas.chat import PreparedTurn, TurnResult
+from app.schemas.chat import ContextMessage, ContextPlan, PreparedTurn, TurnResult
+from app.services.agent_pipeline import PipelineOutcome, run_pipeline_events
 from app.services.chat_context import load_context_plan
 from app.services.chat_budget import context_notice
 from app.services.chat_prewarm import PrewarmQueue, enqueue_prewarm
@@ -178,22 +180,52 @@ async def timed_events(sessions: SessionFactory, turn: PreparedTurn, result: Tur
 async def model_events(sessions: SessionFactory, turn: PreparedTurn, result: TurnResult) -> AsyncIterator[str]:
     work_context = await run_in_threadpool(load_work_context, sessions, turn.user_id, plan_today())
     knowledge_base_ids = await resolve_turn_knowledge_base_ids(sessions, turn)
+    outcome = PipelineOutcome()
+    use_pipeline = turn.plan_project_id is not None and get_settings().agent_pipeline_enabled
+    if use_pipeline:
+        async with aclosing(run_pipeline_events(sessions, turn, knowledge_base_ids, outcome)) as pipeline:
+            async for name, payload in pipeline:
+                yield encode_event(name, payload)
+    if outcome.reason == NO_LIBRARY:
+        knowledge_base_ids = []
     bundle = await collect_references(
         sessions, turn.user_id, knowledge_base_ids, turn.content,
         reserved_tokens=estimate_text_tokens(work_context), include_artifacts=True,
+        preset_hits=outcome.preset_hits,
     )
     if work_context:
         plan = await run_in_threadpool(load_context_plan, sessions, turn, bundle, work_context)
     else:
         plan = await run_in_threadpool(load_context_plan, sessions, turn, bundle)
-    log_references(turn, bundle, knowledge_base_ids, len(plan.work_context))
-    if plan.history_truncated:
-        yield encode_event("context", context_notice(plan))
+    log_references(turn, bundle, knowledge_base_ids, len(plan.work_context), outcome)
+    for event in reference_events(bundle, plan, result, use_pipeline):
+        yield event
+    question = compose_question(bundle.block, turn.content, reason=bundle.reason, work_context=plan.work_context)
+    async with aclosing(answer_events(sessions, turn, result, plan.messages, question)) as events:
+        async for event in events:
+            yield event
+
+
+# 做什么：保存引用快照，并按当轮对应的协议顺序推送引用和上下文提示
+# 入参：引用包、生成计划、可变结果和是否启用编排
+# 返回：首个模型片段之前的零条或多条事件
+def reference_events(bundle: ReferenceBundle, plan: ContextPlan, result: TurnResult, use_pipeline: bool) -> list[str]:
+    events = []
     if bundle.items:
         result.references = list(bundle.items)
-        yield encode_event("references", {"items": bundle.items})
-    question = compose_question(bundle.block, turn.content, reason=bundle.reason, work_context=plan.work_context)
-    iterator = stream_model(plan.messages, question)
+        events.append(encode_event("references", {"items": bundle.items}))
+    if plan.history_truncated:
+        notice = encode_event("context", context_notice(plan))
+        events.insert(len(events) if use_pipeline else 0, notice)
+    return events
+
+
+# 做什么：推送主模型正文并保持原有的流式资源清理
+# 入参：会话工厂、轮次快照、可变结果、当轮历史和最终问题
+# 返回：模型片段流；正常、出错或提前关闭都会关闭上游模型
+async def answer_events(sessions: SessionFactory, turn: PreparedTurn, result: TurnResult,
+                        messages: list[ContextMessage], question: str) -> AsyncIterator[str]:
+    iterator = stream_model(messages, question)
     events = pump_chunks(sessions, turn, iterator, result)
     try:
         async for event in events:
@@ -206,19 +238,22 @@ async def model_events(sessions: SessionFactory, turn: PreparedTurn, result: Tur
 
 
 # 做什么：记录单轮检索的统计与降级原因，不记录问题或资料
-# 入参：生成请求、引用结果、生效的库编号序列和实际采用的背景字符数
+# 入参：生成请求、引用结果、生效库、实际采用的背景字符数和编排结果
 # 返回：无；超时和数据库异常用警告级别记录
 def log_references(
     turn: PreparedTurn, bundle: ReferenceBundle, knowledge_base_ids: Sequence[int], work_context_chars: int,
+    outcome: PipelineOutcome,
 ) -> None:
     degraded = bundle.reason in ("timeout", "db_error")
     log_level = logging.WARNING if degraded else logging.INFO
     block_bytes = len(bundle.block.encode("utf-8"))
     logger.log(
         log_level, "知识库检索 | session_id=%s | knowledge_base_ids=%s | hit_count=%s | kept_count=%s | "
-        "dropped=%s | block_bytes=%s | elapsed_ms=%.1f | degraded=%s | reason=%s | work_context_chars=%s | artifact_hit_count=%s",
+        "dropped=%s | block_bytes=%s | elapsed_ms=%.1f | degraded=%s | reason=%s | work_context_chars=%s | artifact_hit_count=%s"
+        " | preset_hits=%s | run_id=%s",
         turn.session_id, list(knowledge_base_ids), bundle.hit_count, len(bundle.items),
         bundle.dropped, block_bytes, bundle.elapsed_ms, degraded, bundle.reason, work_context_chars, bundle.artifact_hits,
+        outcome.preset_hits is not None, outcome.run_id,
     )
 
 

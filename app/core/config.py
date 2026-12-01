@@ -33,6 +33,10 @@ DEFAULT_KNOWLEDGE_ASR_MODEL = "small"  # CPU 转写使用的本地模型别名
 DEFAULT_KNOWLEDGE_ASR_CACHE_DIR = ".cache/faster-whisper"  # 相对项目根的模型快照缓存
 DEFAULT_DOCUMENT_UPLOAD_DIR = "var/knowledge_uploads"
 DEFAULT_DOCUMENT_PARSE_CONCURRENCY = 2
+DEFAULT_AGENT_PIPELINE_TIMEOUT_MS = 8000
+DEFAULT_AGENT_BRIEF_TIMEOUT_MS = 15000
+DEFAULT_AGENT_BRIEF_MAX_QUESTIONS = 3
+DEFAULT_AGENT_EVIDENCE_LIMIT = 8
 
 
 class Settings(BaseSettings):
@@ -75,6 +79,12 @@ class Settings(BaseSettings):
     llm_timeout_seconds: float = Field(default=DEFAULT_LLM_TIMEOUT_SECONDS, gt=0)
     llm_max_retries: int = Field(default=DEFAULT_LLM_MAX_RETRIES, ge=0, le=3)
     llm_max_output_tokens: int = Field(default=DEFAULT_LLM_MAX_OUTPUT_TOKENS, gt=0)
+
+    agent_pipeline_enabled: bool = True
+    agent_pipeline_timeout_ms: int = Field(default=DEFAULT_AGENT_PIPELINE_TIMEOUT_MS, gt=0)
+    agent_brief_timeout_ms: int = Field(default=DEFAULT_AGENT_BRIEF_TIMEOUT_MS, gt=0)
+    agent_brief_max_questions: int = Field(default=DEFAULT_AGENT_BRIEF_MAX_QUESTIONS, ge=1, le=5)
+    agent_evidence_limit: int = Field(default=DEFAULT_AGENT_EVIDENCE_LIMIT, ge=1, le=20)
 
     # Redis 保存对话缓存和登录锁，停用或故障时分别回源 MySQL 和进程内存。
     redis_enabled: bool = True

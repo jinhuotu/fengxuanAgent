@@ -6,6 +6,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.background import BackgroundTask
 
 from app.api.deps import get_access_token
+from app.api.v1.agent_runs import register_agent_run_route, router as agent_run_router
 from app.core.chat import CHAT_SSE_HEADERS
 from app.db import session as database_session
 from app.schemas.auth import UserInfo
@@ -152,4 +153,8 @@ def session_state_endpoint(session_id: int, response: Response, current_user: Us
     state = chat_history.get_session_state(sessions, current_user.id, session_id)
     response.headers["Cache-Control"] = "no-store"
     return success(state.model_dump(mode="json"))
+
+
+register_agent_run_route(get_chat_user, get_chat_sessions)
+router.include_router(agent_run_router)
 

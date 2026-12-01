@@ -9,6 +9,7 @@ from qdrant_client import models
 from sqlalchemy.dialects import mysql
 
 from app.core.chat import MessageStatus
+from app.core.config import get_settings
 from app.core.plan import RETRIEVAL_BASE_LIMIT
 from app.models.knowledge import KnowledgeBase
 from app.models.plan import PlanProject, PlanProjectBase
@@ -56,7 +57,8 @@ def select_plan(client, session_id, project_id):
 # 做什么：核对对话只查一次计划下的两个库，并连续编号引用
 # 入参：鉴权客户端、关联计划、全文查询替身和模型替身
 # 返回：无；范围、统计、引用编号或顺序错误时失败
-def test_plan_turn_queries_both_libraries_once(rag_client, linked_plan, search_stub, recorded_generation):
+def test_plan_turn_queries_both_libraries_once(rag_client, linked_plan, search_stub, recorded_generation, monkeypatch):
+    monkeypatch.setattr(get_settings(), "agent_pipeline_enabled", False)
     session_id = new_session(rag_client)["id"]
     assert select_plan(rag_client, session_id, linked_plan).status_code == 200
     first = search_stub.return_value[0]
@@ -179,7 +181,8 @@ def test_plan_without_visible_libraries_is_no_selection(rag_client, file_chat_se
 # 做什么：所选计划有库但全文无命中时，继续使用既有空提示
 # 入参：鉴权客户端、关联计划、全文替身和模型消息记录
 # 返回：无；漏掉空提示或产生错误引用时失败
-def test_plan_with_no_hits_keeps_empty_notice(rag_client, linked_plan, search_stub, recorded_generation):
+def test_plan_with_no_hits_keeps_empty_notice(rag_client, linked_plan, search_stub, recorded_generation, monkeypatch):
+    monkeypatch.setattr(get_settings(), "agent_pipeline_enabled", False)
     search_stub.return_value = []
     session_id = new_session(rag_client)["id"]
     assert select_plan(rag_client, session_id, linked_plan).status_code == 200
