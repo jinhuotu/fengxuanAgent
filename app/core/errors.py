@@ -6,11 +6,7 @@
 程序错误（代码 bug、数据库断连，不可预期）走全局兜底，只记日志，不向用户暴露细节。
 """
 
-import logging
-
-from fastapi import FastAPI, Request
-from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI
 
 # 错误码规则：1000-1999 认证类；2000-2999 权限类；3000-3999 对话类。
 # 4000-4999 知识库类；6000-6999 计划类；5000 起是系统级。
@@ -48,6 +44,7 @@ CODE_PLAN_TASK_NOT_FOUND = 6004
 CODE_PLAN_STUDY_ITEM_NOT_FOUND = 6005
 CODE_PLAN_DATE_RANGE = 6006
 CODE_PLAN_ARTIFACT_NOT_FOUND = 6007
+CODE_PLAN_ARTIFACT_VERSION_NOT_FOUND = 6008
 CODE_INTERNAL_ERROR = 5000
 
 DEFAULT_HTTP_STATUS = 400
@@ -355,49 +352,19 @@ class PlanArtifactNotFoundError(BusinessError):
     message = "成果不存在"
 
 
-# 做什么：把上面这些异常接住，转成统一响应结构
-# 入参：app 是 FastAPI 实例（在 main.py 里装配时传入）
-# 返回：无（副作用是给 app 注册三个异常处理器）
-# 为什么三个：业务错误照原样返回给用户；参数校验错误转成可读提示；其余一律 500 且只记日志。
+# 做什么：报告当前成果中没有所请求的历史版本
+# 入参：无，使用公开错误文案
+# 返回：由全局处理器转成 404/6008
+class PlanArtifactVersionNotFoundError(BusinessError):
+    code = CODE_PLAN_ARTIFACT_VERSION_NOT_FOUND
+    http_status = 404
+    message = "成果版本不存在"
+
+
+# 做什么：为 FastAPI 注册统一异常处理器
+# 入参：应用实例
+# 返回：无；保留项目既有的注册入口
 def register_exception_handlers(app: FastAPI) -> None:
-    logger = logging.getLogger(__name__)
+    from app.core.error_handlers import register_exception_handlers as register_handlers
 
-    @app.exception_handler(BusinessError)
-    async def handle_business_error(request: Request, exc: BusinessError) -> JSONResponse:
-        # 预期内的业务错误也留一条记录，否则用户说"点了没反应"时日志里什么都查不到。
-        # 认证类的 1000~1004 由登录保护各自记录、或属于高频噪声，这里不重复记。
-        if exc.code not in CODE_NOT_LOGGED:
-            logger.info(
-                "业务错误 | %s %s | code=%s | http=%s | user_id=%s",
-                request.method, request.url.path, exc.code, exc.http_status,
-                getattr(request.state, "user_id", "-"),
-            )
-        return JSONResponse(
-            status_code=exc.http_status,
-            content={"code": exc.code, "message": exc.message, "data": None},
-        )
-
-    @app.exception_handler(RequestValidationError)
-    async def handle_validation_error(
-        request: Request, exc: RequestValidationError
-    ) -> JSONResponse:
-        # 只取第一条错误，并拼成"字段名 + 原因"，比原生的英文报错对前端友好
-        first_error = exc.errors()[0]
-        field_path = ".".join(str(part) for part in first_error["loc"] if part != "body")
-        readable_message = f"参数不合法：{field_path} {first_error['msg']}"
-        return JSONResponse(
-            status_code=422,
-            content={"code": CODE_INVALID_PARAMS, "message": readable_message, "data": None},
-        )
-
-    @app.exception_handler(Exception)
-    async def handle_unexpected_error(request: Request, exc: Exception) -> JSONResponse:
-        # 系统错误不把堆栈和细节返回给前端：那是给攻击者看的。
-        # 完整堆栈只进日志，日志里带请求路径，方便定位。
-        logging.getLogger(__name__).exception(
-            "未处理异常 | %s %s", request.method, request.url.path
-        )
-        return JSONResponse(
-            status_code=500,
-            content={"code": CODE_INTERNAL_ERROR, "message": INTERNAL_ERROR_MESSAGE, "data": None},
-        )
+    register_handlers(app)

@@ -101,7 +101,7 @@ def test_vector_search_filters_owner_and_base(sessions, memory_qdrant):
     with sessions() as db:
         vector_index.sync_document(db, 1, OWNER_ID, 1)
         vector_index.sync_document(db, 2, OTHER_OWNER_ID, 2)
-        hits = vector_index.search_vectors(OWNER_ID, 1, fake_vector("学习率"), 10)
+        hits = vector_index.search_vectors(OWNER_ID, [1], fake_vector("学习率"), 10)
     assert [hit.chunk_id for hit in hits] == own_ids
 
 
@@ -135,7 +135,7 @@ def test_vector_mode_drops_stale_and_deleted_chunks(sessions, memory_qdrant, mon
     ])
     monkeypatch.setattr(get_settings(), "vector_retrieval_mode", "vector")
     with sessions() as db:
-        result = retrieval.search_relevant_chunks(db, OWNER_ID, 1, query, 3)
+        result = retrieval.search_relevant_chunks(db, OWNER_ID, [1], query, 3)
     assert [hit["chunk_id"] for hit in result.hits] == [chunk_ids[0]]
 
 

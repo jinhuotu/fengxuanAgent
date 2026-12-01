@@ -5,9 +5,6 @@ from typing import Annotated
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from app.core.plan import (
-    ARTIFACT_CONTENT_LENGTH,
-    ARTIFACT_TITLE_LENGTH,
-    ArtifactFormat,
     DAILY_GAIN_LENGTH,
     DAILY_NOTE_LENGTH,
     GOAL_DESCRIPTION_LENGTH,
@@ -23,6 +20,11 @@ from app.core.plan import (
     STUDY_ITEM_TITLE_LENGTH,
     TASK_NOTE_LENGTH,
     TASK_TITLE_LENGTH,
+)
+from app.schemas.plan_artifact_inputs import (
+    ArtifactCreate as ArtifactCreate,
+    ArtifactFromMessage as ArtifactFromMessage,
+    ArtifactUpdate as ArtifactUpdate,
 )
 
 TITLE_TEXT = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -273,40 +275,6 @@ class ProjectBasesUpdate(BaseModel):
     knowledge_base_ids: list[int] = Field(default_factory=list, description="关联的知识库编号，按展示顺序")
 
 
-ARTIFACT_TITLE = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=ARTIFACT_TITLE_LENGTH)]
-ARTIFACT_CONTENT = Annotated[
-    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=ARTIFACT_CONTENT_LENGTH)
-]
-ARTIFACT_FORMAT = Annotated[int, Field(ge=ArtifactFormat.MARKDOWN, le=ArtifactFormat.TEXT)]
-
-
-class ArtifactCreate(BaseModel):
-    """手工新建成果。"""
-
-    title: ARTIFACT_TITLE
-    content: ARTIFACT_CONTENT
-    project_id: int | None = None
-    format: ARTIFACT_FORMAT = ArtifactFormat.MARKDOWN.value
-
-
-class ArtifactFromMessage(BaseModel):
-    """从已完成的助手回答创建成果。"""
-
-    session_id: int
-    message_id: int
-    title: ARTIFACT_TITLE | None = None
-    project_id: int | None = None
-
-
-class ArtifactUpdate(BaseModel):
-    """按提交字段修改成果，计划编号可清空。"""
-
-    title: ARTIFACT_TITLE | None = None
-    content: ARTIFACT_CONTENT | None = None
-    project_id: int | None = None
-    format: ARTIFACT_FORMAT | None = None
-
-
 class ArtifactSummary(BaseModel):
     """用于成果列表的摘要。"""
 
@@ -333,6 +301,36 @@ class ArtifactListResponse(BaseModel):
     """分页成果列表。"""
 
     items: list[ArtifactSummary]
+    total: int
+    page: int
+    page_size: int
+
+
+class ArtifactVersionSummary(BaseModel):
+    """成果历史中的单条版本摘要。"""
+
+    version_no: int
+    title: str
+    summary: str
+    created_at: datetime
+
+
+class ArtifactVersionItem(BaseModel):
+    """用于预览及恢复的成果历史正文。"""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    version_no: int
+    title: str
+    content: str
+    format: int
+    created_at: datetime
+
+
+class ArtifactVersionPage(BaseModel):
+    """按版本号倒序的成果历史页。"""
+
+    items: list[ArtifactVersionSummary]
     total: int
     page: int
     page_size: int

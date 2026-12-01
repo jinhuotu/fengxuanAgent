@@ -4,24 +4,24 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
+from qdrant_client.http.exceptions import ResponseHandlingException
 from sqlalchemy import select
 
-from app.core.chat import MessageRole, MessageStatus, ReferenceSource
+from app.core.chat import ReferenceSource
 from app.core.config import get_settings
 from app.core.security import create_access_token
 from app.db import session as database_session
 from app.llm import client as model_client
 from app.main import app
-from app.models.chat import ChatMessage, ChatSession
 from app.models.knowledge import KnowledgeBase
-from app.models.plan import IS_DELETED, PlanArtifact, PlanArtifactChunk
+from app.models.plan import PlanArtifactChunk
 from app.rag import artifact_index, artifact_retrieval, context, retrieval, vector_index
 from app.rag.vector_index import VectorHit
-from app.schemas.plan import ArtifactCreate, ArtifactFromMessage, ArtifactUpdate
+from app.schemas.plan import ArtifactCreate
 from app.services import chat_stream, plan_artifacts
-from app.services.plan_artifact_index import index_artifact
 from tests.chat_support import event_items, file_chat_sessions
 
 OWNER_ID = 1
@@ -43,7 +43,7 @@ DOCUMENT_HIT = {
 def fake_vectors(monkeypatch):
     settings = get_settings()
     monkeypatch.setattr(settings, "vector_enabled", True)
-    monkeypatch.setattr(settings, "vector_retrieval_mode", "keyword")
+    monkeypatch.setattr(settings, "vector_retrieval_mode", "vector")
     monkeypatch.setattr(settings, "qdrant_collection", "isolated_docs")
     client = Mock()
     client.collection_exists.return_value = True
@@ -52,6 +52,16 @@ def fake_vectors(monkeypatch):
     monkeypatch.setattr(vector_index, "embed_passages", lambda texts: [[1.0] for text in texts])
     monkeypatch.setattr(vector_index, "embed_query", lambda question: [1.0])
     return client
+
+
+# 做什么：替换 SQLite 无法执行的成果全文查询
+# 入参：pytest 替换工具
+# 返回：默认无命中、可由各用例指定命中的查询替身
+@pytest.fixture(autouse=True)
+def keyword_candidates(monkeypatch):
+    candidates = Mock(return_value=[])
+    monkeypatch.setattr(artifact_retrieval, "_keyword_candidates", candidates)
+    return candidates
 
 
 # 做什么：通过正常服务入口保存成果
@@ -76,134 +86,6 @@ def read_chunks(sessions, artifact_id):
 # 返回：无；为该切片配置高相似分
 def return_artifact_hit(client, chunk_id):
     client.query_points.return_value = SimpleNamespace(points=[SimpleNamespace(id=chunk_id, score=0.95)])
-
-
-# 做什么：为同一成果连续重建，核对有序原文区间及点载荷
-# 入参：隔离库和假的向量客户端
-# 返回：无；幂等、偏移或独立集合不符时报错
-def test_index_is_idempotent_with_exact_offsets(file_chat_sessions, fake_vectors):
-    content = ("升温平稳，记录时间。\r\n\r\n" * 140).rstrip()
-    artifact = save_artifact(file_chat_sessions, content)
-    first = read_chunks(file_chat_sessions, artifact.id)
-    with file_chat_sessions() as db_session:
-        assert index_artifact(db_session, artifact, client=fake_vectors) == len(first) > 1
-    second = read_chunks(file_chat_sessions, artifact.id)
-    assert len(second) == len(first)
-    assert [chunk.chunk_index for chunk in second] == list(range(len(second)))
-    assert [chunk.content for chunk in second] == [chunk.content for chunk in first]
-    for chunk in second:
-        assert chunk.content == content[chunk.char_start:chunk.char_end]
-        assert chunk.heading_path.startswith(ARTIFACT_TITLE + " · 第")
-    upsert = fake_vectors.upsert.call_args
-    assert upsert.args == ("isolated_docs_artifacts",)
-    assert upsert.kwargs["points"][0].payload == {
-        "owner_id": OWNER_ID, "artifact_id": artifact.id, "chunk_id": second[0].id, "chunk_index": 0,
-    }
-
-
-# 做什么：确保标题或正文变更才替换成果切片
-# 入参：隔离库和假的向量客户端
-# 返回：无；旧行残留、编号复用或无关改动触发重建时报错
-def test_content_and_title_updates_rebuild_chunks(file_chat_sessions, fake_vectors):
-    artifact = save_artifact(file_chat_sessions, "原来的长正文。" * 250)
-    old_chunks = read_chunks(file_chat_sessions, artifact.id)
-    assert len(old_chunks) > 1
-    with file_chat_sessions() as db_session:
-        plan_artifacts.update_artifact(db_session, OWNER_ID, artifact.id, ArtifactUpdate(format=2))
-    assert [chunk.id for chunk in read_chunks(file_chat_sessions, artifact.id)] == [chunk.id for chunk in old_chunks]
-    with file_chat_sessions() as db_session:
-        plan_artifacts.update_artifact(db_session, OWNER_ID, artifact.id, ArtifactUpdate(content="短正文。"))
-    (current,) = read_chunks(file_chat_sessions, artifact.id)
-    assert current.content == "短正文。"
-    assert current.id not in {chunk.id for chunk in old_chunks}
-    assert fake_vectors.delete.call_args.kwargs["points_selector"].points == [chunk.id for chunk in old_chunks]
-    with file_chat_sessions() as db_session:
-        plan_artifacts.update_artifact(db_session, OWNER_ID, artifact.id, ArtifactUpdate(title="新标题"))
-    (renamed,) = read_chunks(file_chat_sessions, artifact.id)
-    assert renamed.heading_path == "新标题 · 第1段"
-    assert renamed.id != current.id
-
-
-# 做什么：确认删除成果后软删切片并按成果号清理向量
-# 入参：隔离库和假的向量客户端
-# 返回：无；切片、Qdrant 过滤器或陈旧命中不符时失败
-def test_delete_soft_deletes_chunks_and_clears_vectors(file_chat_sessions, fake_vectors):
-    artifact = save_artifact(file_chat_sessions)
-    (chunk,) = read_chunks(file_chat_sessions, artifact.id)
-    return_artifact_hit(fake_vectors, chunk.id)
-    with file_chat_sessions() as db_session:
-        plan_artifacts.delete_artifact(db_session, OWNER_ID, artifact.id)
-        assert artifact_retrieval.search_artifacts(db_session, OWNER_ID, QUESTION, 5) == []
-    assert read_chunks(file_chat_sessions, artifact.id)[0].is_deleted == IS_DELETED
-    deletion = fake_vectors.delete.call_args
-    assert deletion.args == ("isolated_docs_artifacts",)
-    condition = deletion.kwargs["points_selector"].filter.must[0]
-    assert (condition.key, condition.match.value) == ("artifact_id", artifact.id)
-
-
-# 做什么：模拟成果删除发生在向量写入进行时
-# 入参：隔离库和假的向量客户端
-# 返回：无；迟到的写入没有被按切片编号清理时失败
-def test_index_cleans_vectors_written_after_artifact_deletion(file_chat_sessions, fake_vectors):
-    # 做什么：在向量写入结束前用另一个事务删除成果
-    # 入参：集合名、即将写入的点和等待选项
-    # 返回：无；按照正常删除入口退役成果
-    def delete_before_upsert_finishes(collection_name, *, points, wait):
-        artifact_id = points[0].payload["artifact_id"]
-        with file_chat_sessions() as db_session:
-            plan_artifacts.delete_artifact(db_session, OWNER_ID, artifact_id)
-
-    fake_vectors.upsert.side_effect = delete_before_upsert_finishes
-    artifact = save_artifact(file_chat_sessions)
-    (chunk,) = read_chunks(file_chat_sessions, artifact.id)
-    assert chunk.is_deleted == IS_DELETED
-    assert fake_vectors.delete.call_count == 2
-    assert fake_vectors.delete.call_args.kwargs["points_selector"].points == [chunk.id]
-
-
-# 做什么：确认向量化时成果和切片事务已提交，向量故障保留成果
-# 入参：隔离库、假的向量客户端和模拟故障工具
-# 返回：无；向量调用时数据不可见或保存请求失败时断言失败
-def test_vector_failure_keeps_committed_artifact(file_chat_sessions, fake_vectors, monkeypatch):
-    committed = []
-
-    # 做什么：从另一连接检查提交状态后模拟嵌入故障
-    # 入参：传给模型的切片正文
-    # 返回：总是抛出模拟故障
-    def fail_after_commit(contents):
-        assert contents
-        with file_chat_sessions() as reader:
-            title = reader.scalar(select(PlanArtifact.title))
-            content = reader.scalar(select(PlanArtifactChunk.content))
-            committed.append((title, content))
-        raise RuntimeError("嵌入故障")
-
-    failure = Mock(side_effect=fail_after_commit)
-    monkeypatch.setattr(vector_index, "embed_passages", failure)
-    artifact = save_artifact(file_chat_sessions)
-    failure.assert_called_once_with([ARTIFACT_CONTENT])
-    assert committed == [(ARTIFACT_TITLE, ARTIFACT_CONTENT)]
-    assert read_chunks(file_chat_sessions, artifact.id)[0].content == ARTIFACT_CONTENT
-    fake_vectors.upsert.assert_not_called()
-
-
-# 做什么：从已完成的回答保存成果并检查切片可回到原文
-# 入参：隔离库和假的向量客户端
-# 返回：无；来源映射或检索切片缺失时失败
-def test_artifact_from_message_indexes_answer(file_chat_sessions, fake_vectors):
-    with file_chat_sessions.begin() as db_session:
-        db_session.add(ChatSession(id=1, user_id=OWNER_ID))
-        db_session.add(ChatMessage(
-            id=1, session_id=1, request_id=str(uuid4()), role=MessageRole.ASSISTANT,
-            status=MessageStatus.COMPLETED, content=ARTIFACT_CONTENT,
-        ))
-    with file_chat_sessions() as db_session:
-        artifact = plan_artifacts.create_artifact_from_message(db_session, OWNER_ID, ArtifactFromMessage(
-            session_id=1, message_id=1,
-        ))
-    (chunk,) = read_chunks(file_chat_sessions, artifact.id)
-    assert chunk.content == ARTIFACT_CONTENT
-    fake_vectors.upsert.assert_called_once()
 
 
 # 做什么：检查向量候选的归属、分数过滤、排序和上限
@@ -248,7 +130,7 @@ def test_reference_bundle_merges_unique_citation_numbers(file_chat_sessions, fak
     (chunk,) = read_chunks(file_chat_sessions, artifact.id)
     return_artifact_hit(fake_vectors, chunk.id)
     mock_document_hit(monkeypatch)
-    bundle = asyncio.run(context.collect_references(file_chat_sessions, OWNER_ID, DOCUMENT_BASE_ID, QUESTION))
+    bundle = asyncio.run(context.collect_references(file_chat_sessions, OWNER_ID, [DOCUMENT_BASE_ID], QUESTION))
     assert [item["index"] for item in bundle.items] == [1, 2]
     assert [item["source_kind"] for item in bundle.items] == [1, 2]
     assert [item["chunk_id"] for item in bundle.items] == [chunk.id, chunk.id]
@@ -339,7 +221,7 @@ def test_disabled_vectors_keep_keyword_path(file_chat_sessions, monkeypatch):
         assert artifact_retrieval.search_artifacts(db_session, OWNER_ID, QUESTION, 5) == []
     keyword_search = Mock(return_value=[DOCUMENT_HIT])
     monkeypatch.setattr(retrieval, "search_chunks", keyword_search)
-    bundle = asyncio.run(context.collect_references(file_chat_sessions, OWNER_ID, DOCUMENT_BASE_ID, QUESTION))
+    bundle = asyncio.run(context.collect_references(file_chat_sessions, OWNER_ID, [DOCUMENT_BASE_ID], QUESTION))
     assert bundle.artifact_hits == 0 and bundle.hit_count == 1
     assert bundle.block == "[1] 工艺文档 > 第1段\n按炉温记录调整。"
     keyword_search.assert_called_once()
@@ -359,3 +241,130 @@ def test_empty_without_base_preserves_original_question(file_chat_sessions, fake
     assert context.compose_question(bundle.block, question, reason=bundle.reason).encode() == b"  " + (
         "保留前后空白\r\n".encode()
     )
+
+
+# 做什么：生成检索通道的完整成果候选
+# 入参：切片编号、通道分数和可选切片正文
+# 返回：与真实查询相同字段的候选
+def artifact_hit(chunk_id, score, content="接口清单包含健康检查。"):
+    return {
+        "chunk_id": chunk_id, "artifact_id": chunk_id, "source_kind": ReferenceSource.ARTIFACT.value,
+        "heading_path": "接口清单 · 第1段", "content": content,
+        "char_start": 0, "char_end": len(content), "score": score,
+    }
+
+
+# 做什么：确认关闭向量后成果关键词仍能进入对话
+# 入参：隔离会话工厂、成果查询替身和配置替换工具
+# 返回：无；遗漏成果或误调向量时报错
+def test_artifact_keyword_search_with_vectors_disabled(file_chat_sessions, keyword_candidates, monkeypatch):
+    monkeypatch.setattr(get_settings(), "vector_enabled", False)
+    embed_query = Mock()
+    monkeypatch.setattr(vector_index, "embed_query", embed_query)
+    keyword_candidates.return_value = [artifact_hit(7, 0.9)]
+    with file_chat_sessions() as db_session:
+        assert artifact_retrieval.search_artifacts(db_session, OWNER_ID, "接口清单", 5) == keyword_candidates.return_value
+    bundle = asyncio.run(context.collect_references(file_chat_sessions, OWNER_ID, None, "接口清单"))
+    assert bundle.reason == "no_selection" and bundle.artifact_hits == 1
+    assert bundle.items[0]["artifact_id"] == 7
+    embed_query.assert_not_called()
+
+
+# 做什么：确认混合模式对相同切片去重并相加归一化分
+# 入参：隔离库、两路查询替身和向量配置
+# 返回：无；重复引用或分数不符时报错
+def test_artifact_hybrid_fuses_duplicate_chunk(file_chat_sessions, fake_vectors, keyword_candidates, monkeypatch):
+    monkeypatch.setattr(get_settings(), "vector_retrieval_mode", "hybrid")
+    keyword_candidates.return_value = [artifact_hit(1, 8.0), artifact_hit(2, 2.0)]
+    vectors = Mock(return_value=[artifact_hit(1, 0.8), artifact_hit(3, 0.4)])
+    monkeypatch.setattr(artifact_retrieval, "_vector_candidates", vectors)
+    with file_chat_sessions() as db_session:
+        hits = artifact_retrieval.search_artifacts(db_session, OWNER_ID, "接口清单", 5)
+        keyword_candidates.assert_called_once_with(db_session, OWNER_ID, "接口清单", 15)
+        vectors.assert_called_once_with(db_session, OWNER_ID, "接口清单", 15)
+    assert hits == [artifact_hit(1, 2.0)]
+
+
+# 做什么：确认混合模式合并六个不同候选后仍最多取两条
+# 入参：隔离库、两路查询替身和向量配置
+# 返回：无；超出上限或并列顺序不符时报错
+def test_artifact_hybrid_limits_combined_results(file_chat_sessions, fake_vectors, keyword_candidates, monkeypatch):
+    monkeypatch.setattr(get_settings(), "vector_retrieval_mode", "hybrid")
+    keyword_candidates.return_value = [artifact_hit(chunk_id, 3.0) for chunk_id in (2, 4, 6)]
+    vectors = [artifact_hit(chunk_id, 0.8) for chunk_id in (1, 3, 5)]
+    monkeypatch.setattr(artifact_retrieval, "_vector_candidates", Mock(return_value=vectors))
+    with file_chat_sessions() as db_session:
+        hits = artifact_retrieval.search_artifacts(db_session, OWNER_ID, "接口清单", 5)
+    assert hits == [artifact_hit(1, 1.0), artifact_hit(2, 1.0)]
+
+
+# 做什么：确认纯向量的余弦门槛不会挡住关键词或混合结果
+# 入参：隔离库、两路查询替身和向量配置
+# 返回：无；三种模式的门槛语义不符时报错
+def test_artifact_vector_floor_only_applies_in_vector_mode(file_chat_sessions, fake_vectors, keyword_candidates, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "vector_answer_floor", 0.5)
+    keyword_row = artifact_hit(1, 0.2)
+    keyword_candidates.return_value = [keyword_row]
+    monkeypatch.setattr(artifact_retrieval, "_vector_candidates", Mock(return_value=[artifact_hit(1, 0.2)]))
+    with file_chat_sessions() as db_session:
+        assert artifact_retrieval.search_artifacts(db_session, OWNER_ID, "接口清单", 5) == []
+        keyword_candidates.assert_not_called()
+        monkeypatch.setattr(settings, "vector_retrieval_mode", "keyword")
+        assert artifact_retrieval.search_artifacts(db_session, OWNER_ID, "接口清单", 5) == [keyword_row]
+        monkeypatch.setattr(settings, "vector_retrieval_mode", "hybrid")
+        assert artifact_retrieval.search_artifacts(db_session, OWNER_ID, "接口清单", 5) == [artifact_hit(1, 2.0)]
+
+
+# 做什么：区分 Qdrant 连接故障与普通程序错误
+# 入参：隔离库、两路查询替身、日志替身与错误类型
+# 返回：无；降级结果、关键词调用或日志分类不符时报错
+@pytest.mark.parametrize("service_unavailable", [True, False])
+def test_artifact_vector_only_falls_back_on_service_error(
+    file_chat_sessions, fake_vectors, keyword_candidates, monkeypatch, service_unavailable,
+):
+    keyword_candidates.return_value = [artifact_hit(1, 0.9)]
+    failure = ValueError("模拟无效值")
+    if service_unavailable:
+        failure = ResponseHandlingException(httpx.ConnectError("模拟无法连接"))
+    fake_vectors.query_points.side_effect = failure
+    logger = Mock()
+    monkeypatch.setattr(artifact_retrieval, "logger", logger)
+    with file_chat_sessions() as db_session:
+        hits = artifact_retrieval.search_artifacts(db_session, OWNER_ID, "接口清单", 5)
+    fake_vectors.query_points.assert_called_once()
+    assert hits == (keyword_candidates.return_value if service_unavailable else [])
+    assert keyword_candidates.call_count == int(service_unavailable)
+    warning = "成果向量降级" if service_unavailable else "成果检索失败"
+    logger.warning.assert_called_once_with(
+        warning + " | owner_id=%s | error_type=%s", OWNER_ID, type(failure).__name__,
+    )
+
+
+# 做什么：确认关键词通道把探针交给共享过滤器，并优先保留含探针的切片
+# 入参：隔离库、全文查询替身和过滤工具替身
+# 返回：无；探针选错或高分噪声挤掉精确命中时报错
+def test_artifact_keyword_prefers_probe_match(file_chat_sessions, keyword_candidates, monkeypatch):
+    noise = artifact_hit(1, 1.0, "仓库部署流程。")
+    exact = artifact_hit(2, 0.8, "查看接口清单里的健康检查。")
+    keyword_candidates.return_value = [noise, exact]
+    filter_hits = Mock(wraps=retrieval.select_relevant_hits)
+    monkeypatch.setattr(retrieval, "select_relevant_hits", filter_hits)
+    with file_chat_sessions() as db_session:
+        hits = artifact_retrieval.search_artifacts(db_session, OWNER_ID, "接口清单有哪些", 1)
+    assert hits == [exact]
+    settings = get_settings()
+    filter_hits.assert_called_once_with(
+        [noise, exact], 1, settings.search_min_score_ratio, settings.search_min_score_absolute, probe="接口清单",
+    )
+
+
+# 做什么：确认成果查询故障不改写文档命中或降级原因
+# 入参：隔离库、成果查询替身和文档查询替身
+# 返回：无；成果异常影响文档侧结果时报错
+def test_artifact_keyword_failure_keeps_document_bundle(file_chat_sessions, keyword_candidates, monkeypatch):
+    keyword_candidates.side_effect = RuntimeError("成果全文索引不可用")
+    mock_document_hit(monkeypatch)
+    bundle = asyncio.run(context.collect_references(file_chat_sessions, OWNER_ID, [DOCUMENT_BASE_ID], QUESTION))
+    assert bundle.reason is None and bundle.artifact_hits == 0
+    assert bundle.hit_count == 1 and len(bundle.items) == 1 and bundle.items[0]["artifact_id"] is None

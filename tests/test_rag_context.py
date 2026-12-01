@@ -79,11 +79,11 @@ def test_reference_budget_logs_original_and_retained_bytes(caplog) -> None:
     hits = [make_hit(chunk_id, "标题", content) for chunk_id in (1, 2, 3)]
     full_block, _ = build_reference_block(hits, byte_budget * len(hits))
     with caplog.at_level(logging.INFO, logger="app.rag.context"):
-        block, items = build_reference_block(hits, byte_budget, knowledge_base_id=knowledge_base_id)
+        block, items = build_reference_block(hits, byte_budget, knowledge_base_ids=[knowledge_base_id])
     original_bytes = len(full_block.encode("utf-8"))
     retained_bytes = len(block.encode("utf-8"))
     assert len(items) == 2 and retained_bytes <= byte_budget < original_bytes
-    assert (f"参考资料块被预算裁剪 | knowledge_base_id={knowledge_base_id} | 原始={original_bytes} 字节 | "
+    assert (f"参考资料块被预算裁剪 | knowledge_base_ids={[knowledge_base_id]} | 原始={original_bytes} 字节 | "
             f"保留={retained_bytes} 字节 | 预算={byte_budget} 字节") in caplog.messages
 
 

@@ -70,10 +70,10 @@ def _render_reference(hit: Mapping[str, Any], index: int) -> tuple[str, Referenc
 
 
 # 做什么：按命中顺序加入预算内的完整切片，生成资料和引用元数据
-# 入参：命中行、资料块的 UTF-8 字节预算和可用于裁剪日志的知识库编号
+# 入参：命中行、资料块的 UTF-8 字节预算和可用于裁剪日志的知识库编号序列
 # 返回：资料块与已入选的引用；没有可容纳的切片时返回空块和空列表
 def build_reference_block(
-    hits: Sequence[Mapping[str, Any]], byte_budget: int, *, knowledge_base_id: int | None = None,
+    hits: Sequence[Mapping[str, Any]], byte_budget: int, *, knowledge_base_ids: Sequence[int] | None = None,
 ) -> tuple[str, list[ReferenceItem]]:
     parts: list[str] = []
     kept_items: list[ReferenceItem] = []
@@ -94,10 +94,10 @@ def build_reference_block(
         parts.append(part)
         kept_items.append(item)
     block = "".join(parts)
-    if knowledge_base_id is not None and len(kept_items) < len(hits):
+    if knowledge_base_ids and len(kept_items) < len(hits):
         logger.info(
-            "参考资料块被预算裁剪 | knowledge_base_id=%s | 原始=%s 字节 | 保留=%s 字节 | 预算=%s 字节",
-            knowledge_base_id, original_bytes, kept_bytes, byte_budget,
+            "参考资料块被预算裁剪 | knowledge_base_ids=%s | 原始=%s 字节 | 保留=%s 字节 | 预算=%s 字节",
+            list(knowledge_base_ids), original_bytes, kept_bytes, byte_budget,
         )
     return block, kept_items
 
@@ -118,13 +118,13 @@ def compose_question(
 
 
 # 做什么：在线程自己的短会话里执行一次切片查询
-# 入参：会话工厂、当前用户编号、已选库编号和原问题
+# 入参：会话工厂、当前用户编号、已选库编号序列和原问题
 # 返回：筛选后的命中及丢弃数；异常交给等待方降级
 def _fetch_reference_hits(
-    sessions: sessionmaker[Session], owner_id: int, knowledge_base_id: int, question: str
+    sessions: sessionmaker[Session], owner_id: int, knowledge_base_ids: Sequence[int], question: str
 ) -> retrieval.RelevantSearchResult:
     with sessions() as db_session:
-        return retrieval.search_relevant_chunks(db_session, owner_id, knowledge_base_id, question, RAG_TOP_K)
+        return retrieval.search_relevant_chunks(db_session, owner_id, knowledge_base_ids, question, RAG_TOP_K)
 
 
 # 做什么：算出本轮资料块在总预算内最多还能占多少字节
@@ -139,18 +139,18 @@ def _reference_budget(question: str, byte_budget: int, reserved_tokens: int = 0)
 
 
 # 做什么：限时查询所选知识库并确定文档侧降级原因
-# 入参：会话工厂、用户编号、可空库编号和原问题
+# 入参：会话工厂、用户编号、可空库编号序列和原问题
 # 返回：文档候选及原因；无库、超时或查询失败时返回空候选
 async def _document_references(
-    sessions: sessionmaker[Session], owner_id: int, knowledge_base_id: int | None, question: str,
+    sessions: sessionmaker[Session], owner_id: int, knowledge_base_ids: Sequence[int] | None, question: str,
 ) -> tuple[retrieval.RelevantSearchResult, ReferenceReason | None]:
     empty = retrieval.RelevantSearchResult(hits=[], candidates=0, dropped=0)
-    if knowledge_base_id is None:
+    if not knowledge_base_ids:
         return empty, "no_selection"
     try:
         # 新手注意：超时像停止等回电，已发出的同步查询仍由自己的线程收尾并关会话。
         result = await asyncio.wait_for(
-            asyncio.to_thread(_fetch_reference_hits, sessions, owner_id, knowledge_base_id, question),
+            asyncio.to_thread(_fetch_reference_hits, sessions, owner_id, knowledge_base_ids, question),
             timeout=get_settings().chat_rag_timeout_ms / MILLISECONDS_PER_SECOND,
         )
     except TimeoutError:
@@ -177,24 +177,24 @@ def _fetch_artifact_hits(sessions: sessionmaker[Session], owner_id: int, questio
 
 
 # 做什么：合并文档和成果命中，按同一预算输出完整引用
-# 入参：会话工厂、当前用户、可空库编号、原问题、预留预算和成果开关
+# 入参：会话工厂、当前用户、可空库编号序列、原问题、预留预算和成果开关
 # 返回：引用块及两路命中统计，降级原因由文档查询决定
 async def collect_references(
-    sessions: sessionmaker[Session], owner_id: int, knowledge_base_id: int | None, question: str, *,
+    sessions: sessionmaker[Session], owner_id: int, knowledge_base_ids: Sequence[int] | None, question: str, *,
     reserved_tokens: int = 0, include_artifacts: bool = True,
 ) -> ReferenceBundle:
     started_at = monotonic()
-    result, reason = await _document_references(sessions, owner_id, knowledge_base_id, question)
+    result, reason = await _document_references(sessions, owner_id, knowledge_base_ids, question)
     settings = get_settings()
     artifacts = []
-    if include_artifacts and settings.vector_enabled:
+    if include_artifacts:
         artifacts = await asyncio.to_thread(_fetch_artifact_hits, sessions, owner_id, question)
     elapsed_ms = (monotonic() - started_at) * MILLISECONDS_PER_SECOND
     hits = [*result.hits, *artifacts]
     if not hits:
         return ReferenceBundle(reason=reason, dropped=result.dropped, elapsed_ms=elapsed_ms)
     block_budget = _reference_budget(question, settings.chat_rag_token_budget, reserved_tokens)
-    block, kept_items = build_reference_block(hits, block_budget, knowledge_base_id=knowledge_base_id)
+    block, kept_items = build_reference_block(hits, block_budget, knowledge_base_ids=knowledge_base_ids)
     return ReferenceBundle(
         block=block, items=kept_items, hit_count=len(result.hits), reason=reason,
         dropped=result.dropped, elapsed_ms=elapsed_ms, artifact_hits=len(artifacts),

@@ -184,12 +184,14 @@ def delete_knowledge_base(knowledge_base_id: int, client: QdrantClient | None = 
 
 
 # 做什么：按用户和库过滤后做相似度检索，只返回切片编号和分数
-# 入参：用户编号、库编号、查询向量、返回条数及可注入客户端
-# 返回：按相似度降序的命中；空集合返回空列表
+# 入参：用户编号、库编号序列、查询向量、返回条数及可注入客户端
+# 返回：按相似度降序的命中；空范围或空集合返回空列表
 def search_vectors(
-    owner_id: int, knowledge_base_id: int, query_vector: list[float], limit: int,
+    owner_id: int, knowledge_base_ids: Sequence[int], query_vector: list[float], limit: int,
     client: QdrantClient | None = None,
 ) -> list[VectorHit]:
+    if not knowledge_base_ids:
+        return []
     settings = get_settings()
     qdrant = client or get_client()
     if not qdrant.collection_exists(settings.qdrant_collection):
@@ -198,7 +200,7 @@ def search_vectors(
         settings.qdrant_collection, query=query_vector, limit=limit, with_payload=False, with_vectors=False,
         query_filter=models.Filter(must=[
             models.FieldCondition(key="owner_id", match=models.MatchValue(value=owner_id)),
-            models.FieldCondition(key="knowledge_base_id", match=models.MatchValue(value=knowledge_base_id)),
+            models.FieldCondition(key="knowledge_base_id", match=models.MatchAny(any=list(knowledge_base_ids))),
         ]),
     ).points
     return [VectorHit(chunk_id=int(hit.id), score=float(hit.score)) for hit in hits]

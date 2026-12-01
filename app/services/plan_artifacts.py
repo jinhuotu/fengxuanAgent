@@ -1,17 +1,21 @@
 """保存本人手工成果与已完成的助手回答，提供分页摘要和正文。"""
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, delete, func, select
 from sqlalchemy.orm import Session
 
 from app.core.chat import MessageRole, MessageStatus
-from app.core.errors import BusinessError, PlanArtifactNotFoundError
+from app.core.errors import BusinessError, PlanArtifactNotFoundError, PlanArtifactVersionNotFoundError
 from app.core.logging import get_logger
 from app.core.plan import (
     ARTIFACT_CHAT_TITLE_LENGTH, ARTIFACT_CONTENT_LENGTH, ARTIFACT_FALLBACK_TITLE,
-    ARTIFACT_INVALID_MESSAGE, ARTIFACT_SUMMARY_LENGTH, ARTIFACT_TOO_LONG_MESSAGE, ArtifactSource,
+    ARTIFACT_INVALID_MESSAGE, ARTIFACT_MAX_PAGE_SIZE, ARTIFACT_SUMMARY_LENGTH,
+    ARTIFACT_TOO_LONG_MESSAGE, ARTIFACT_VERSION_LIMIT, ArtifactSource,
 )
 from app.models.chat import ChatMessage, ChatSession
-from app.models.plan import IS_DELETED, IS_NOT_DELETED, PlanArtifact, PlanProject
-from app.schemas.plan import ArtifactCreate, ArtifactFromMessage, ArtifactItem, ArtifactListResponse, ArtifactSummary, ArtifactUpdate
+from app.models.plan import IS_DELETED, IS_NOT_DELETED, PlanArtifact, PlanArtifactVersion, PlanProject
+from app.schemas.plan import (
+    ArtifactCreate, ArtifactFromMessage, ArtifactItem, ArtifactListResponse, ArtifactSummary, ArtifactUpdate,
+    ArtifactVersionItem, ArtifactVersionPage, ArtifactVersionSummary,
+)
 from app.services.plan_artifact_index import drop_artifact_index, index_artifact
 from app.services.plan_common import owned_filter, owned_project
 
@@ -174,6 +178,31 @@ def get_artifact(db_session: Session, owner_id: int, artifact_id: int) -> Artifa
     return _artifact_item(db_session, _owned_artifact(db_session, owner_id, artifact_id))
 
 
+# 做什么：限定版本查询的成果和用户
+# 入参：成果编号与当前用户编号
+# 返回：版本表的查询条件
+def _version_filter(owner_id: int, artifact_id: int):
+    return and_(PlanArtifactVersion.owner_id == owner_id, PlanArtifactVersion.artifact_id == artifact_id)
+
+
+# 做什么：在当前写事务内留存编辑前的成果，并裁剪最旧版本
+# 入参：写会话和已经锁定的成果行
+# 返回：无；失败时由调用者的事务整体回滚
+def _snapshot_version(db_session: Session, artifact: PlanArtifact) -> None:
+    scope = _version_filter(artifact.owner_id, artifact.id)
+    latest = db_session.scalar(select(func.max(PlanArtifactVersion.version_no)).where(scope)) or 0
+    version_no = latest + 1
+    db_session.add(PlanArtifactVersion(
+        artifact_id=artifact.id, owner_id=artifact.owner_id, version_no=version_no,
+        title=artifact.title, content=artifact.content, format=artifact.format,
+    ))
+    db_session.flush()
+    # 新手注意：只允许从队尾追加、从队首淘汰，版本号连续，所以可以直接算出淘汰线。
+    cutoff = version_no - ARTIFACT_VERSION_LIMIT
+    if cutoff > 0:
+        db_session.execute(delete(PlanArtifactVersion).where(scope, PlanArtifactVersion.version_no <= cutoff))
+
+
 # 做什么：更新提交的成果字段，允许将计划清空
 # 入参：写会话、用户编号、成果编号及修改请求
 # 返回：更新后的详情；成果或新计划不可见时抛业务错误
@@ -188,6 +217,8 @@ def update_artifact(db_session: Session, owner_id: int, artifact_id: int, payloa
             if payload.project_id is not None:
                 owned_project(db_session, owner_id, payload.project_id, lock=True)
             changes["project_id"] = payload.project_id
+        if needs_index:
+            _snapshot_version(db_session, artifact)
         for field_name, field_value in changes.items():
             setattr(artifact, field_name, field_value)
         db_session.flush()
@@ -208,3 +239,67 @@ def delete_artifact(db_session: Session, owner_id: int, artifact_id: int) -> Non
         drop_artifact_index(db_session, artifact_id)
     except Exception as error:
         logger.warning("成果索引清理失败 | artifact_id=%s | error_type=%s", artifact_id, type(error).__name__)
+
+
+# 做什么：按版本号倒序分页查询本人可见成果的历史摘要
+# 入参：读会话、用户编号、成果编号与请求的分页参数
+# 返回：历史摘要页；成果不可见时抛 404/6007
+def list_versions(db_session: Session, owner_id: int, artifact_id: int, page: int, page_size: int) -> ArtifactVersionPage:
+    _owned_artifact(db_session, owner_id, artifact_id)
+    scope = _version_filter(owner_id, artifact_id)
+    page_size = min(page_size, ARTIFACT_MAX_PAGE_SIZE)
+    total = db_session.scalar(select(func.count()).select_from(PlanArtifactVersion).where(scope))
+    offset = (page - 1) * page_size
+    if offset >= total:
+        return ArtifactVersionPage(items=[], total=total, page=page, page_size=page_size)
+    statement = select(
+        PlanArtifactVersion.version_no, PlanArtifactVersion.title, PlanArtifactVersion.created_at,
+        func.substr(PlanArtifactVersion.content, 1, ARTIFACT_SUMMARY_LENGTH).label("summary"),
+    ).where(scope).order_by(PlanArtifactVersion.version_no.desc()).offset(offset).limit(page_size)
+    items = [
+        ArtifactVersionSummary(version_no=row.version_no, title=row.title,
+                               summary=single_line(row.summary), created_at=row.created_at)
+        for row in db_session.execute(statement)
+    ]
+    return ArtifactVersionPage(items=items, total=total, page=page, page_size=page_size)
+
+
+# 做什么：读取已校验可见成果中的指定版本
+# 入参：数据库会话、已校验的成果行和版本号
+# 返回：历史版本；找不到时抛 404/6008
+def _load_version(db_session: Session, artifact: PlanArtifact, version_no: int) -> PlanArtifactVersion:
+    version = db_session.scalar(select(PlanArtifactVersion).where(
+        _version_filter(artifact.owner_id, artifact.id), PlanArtifactVersion.version_no == version_no,
+    ))
+    if version is None:
+        raise PlanArtifactVersionNotFoundError()
+    return version
+
+
+# 做什么：读取本人成果某个版本的完整标题、正文和格式
+# 入参：读会话、用户编号、成果编号和版本号
+# 返回：历史版本详情；成果或版本不可见时抛相应业务错误
+def get_version(db_session: Session, owner_id: int, artifact_id: int, version_no: int) -> ArtifactVersionItem:
+    artifact = _owned_artifact(db_session, owner_id, artifact_id)
+    return ArtifactVersionItem.model_validate(_load_version(db_session, artifact, version_no))
+
+
+# 做什么：保留当前版本并在同一事务恢复目标版本
+# 入参：写会话、用户编号、成果编号和目标版本号
+# 返回：恢复后的成果详情；成果或版本不可见时抛相应业务错误
+def restore_version(db_session: Session, owner_id: int, artifact_id: int, version_no: int) -> ArtifactItem:
+    with db_session.begin():
+        artifact = _owned_artifact(db_session, owner_id, artifact_id, lock=True)
+        version = _load_version(db_session, artifact, version_no)
+        # 目标版本可能因本次快照而被裁剪，先取出要恢复的字段。
+        title, content, artifact_format = version.title, version.content, version.format
+        needs_index = (artifact.title, artifact.content) != (title, content)
+        _snapshot_version(db_session, artifact)
+        artifact.title = title
+        artifact.content = content
+        artifact.format = artifact_format
+        db_session.flush()
+        item = _artifact_item(db_session, artifact)
+    if needs_index:
+        _try_index_artifact(db_session, item)
+    return item

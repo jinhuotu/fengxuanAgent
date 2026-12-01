@@ -33,6 +33,7 @@ ISOLATED_DATABASE_NAME = "chat_verify"
 ISOLATED_DATABASE_PASSWORD = "chat-isolated-only"
 REAL_COLLECTION = "fengxuan_chunks"
 FULLTEXT_INDEX_NAME = "ft_knowledge_chunks_content"
+ARTIFACT_FULLTEXT_INDEX_NAME = "ft_plan_artifact_chunks_content"
 FULLTEXT_INDEX_MARKER = f"FULLTEXT KEY `{FULLTEXT_INDEX_NAME}`"
 NGRAM_PARSER_MARKER = "WITH PARSER `ngram`"
 SMOKE_USER_ID = 1
@@ -84,13 +85,12 @@ def run_migrations_to_head():
 
 # 做什么：找出迁移结果与模型之间对不上的地方
 # 入参：隔离库的一个连接
-# 返回：差异列表。全文索引只写在迁移里、模型不声明，所以 autogenerate 必然报"多出一个索引"，
-#       这一项是预期的，不算问题；除此之外任何差异都说明迁移和模型对不上
+# 返回：差异列表；全文索引只写在迁移中，因此跳过两个已知全文索引
 def collect_unexpected_schema_differences(connection):
     differences = []
     for difference in compare_metadata(MigrationContext.configure(connection), Base.metadata):
         is_known_index = (difference[0] == "remove_index"
-                          and getattr(difference[1], "name", None) == FULLTEXT_INDEX_NAME)
+                          and getattr(difference[1], "name", None) in (FULLTEXT_INDEX_NAME, ARTIFACT_FULLTEXT_INDEX_NAME))
         if not is_known_index:
             differences.append(difference)
     return differences

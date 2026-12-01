@@ -165,13 +165,13 @@ def test_vector_search_ranks_related_passage_first(throwaway_collection):
     assert_leave_passage_is_closest(query_vector, passage_vectors)
     write_smoke_documents()
 
-    hits = vector_index.search_vectors(SMOKE_OWNER_ID, SMOKE_BASE_ID, query_vector, VECTOR_SEARCH_LIMIT)
+    hits = vector_index.search_vectors(SMOKE_OWNER_ID, [SMOKE_BASE_ID], query_vector, VECTOR_SEARCH_LIMIT)
     assert hits[0].chunk_id == SMOKE_CHUNK_ID_START, f"最相似的不是讲请假的切片：{hits}"
     assert hits[0].score > hits[1].score, f"第一名没有明显领先，说明排序不可靠：{hits}"
-    other_owner_hits = vector_index.search_vectors(SMOKE_OWNER_ID + 1, SMOKE_BASE_ID, query_vector,
+    other_owner_hits = vector_index.search_vectors(SMOKE_OWNER_ID + 1, [SMOKE_BASE_ID], query_vector,
                                                    VECTOR_SEARCH_LIMIT)
     assert other_owner_hits == [], "别的用户查到了"
-    other_base_hits = vector_index.search_vectors(SMOKE_OWNER_ID, SMOKE_BASE_ID + 1, query_vector,
+    other_base_hits = vector_index.search_vectors(SMOKE_OWNER_ID, [SMOKE_BASE_ID + 1], query_vector,
                                                   VECTOR_SEARCH_LIMIT)
     assert other_base_hits == [], "别的库查到了"
 

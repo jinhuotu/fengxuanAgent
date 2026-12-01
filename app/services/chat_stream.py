@@ -1,7 +1,7 @@
 """流式生成编排；断线、异常和成功都必须结束数据库中的生成状态。"""
 import asyncio
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import aclosing, suppress
 from dataclasses import dataclass
 from time import monotonic
@@ -23,6 +23,7 @@ from app.services.chat_history import SessionFactory
 from app.services.chat_turns import finish_turn, save_partial_answer, turn_is_active
 from app.services.plan_common import plan_today
 from app.services.plan_work_context import load_work_context
+from app.services.retrieval_scope import resolve_turn_knowledge_base_ids
 from app.utils.sse import encode_event
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -176,15 +177,16 @@ async def timed_events(sessions: SessionFactory, turn: PreparedTurn, result: Tur
 # 返回：模型事件流，提前关闭也会清理上游请求
 async def model_events(sessions: SessionFactory, turn: PreparedTurn, result: TurnResult) -> AsyncIterator[str]:
     work_context = await run_in_threadpool(load_work_context, sessions, turn.user_id, plan_today())
+    knowledge_base_ids = await resolve_turn_knowledge_base_ids(sessions, turn)
     bundle = await collect_references(
-        sessions, turn.user_id, turn.knowledge_base_id, turn.content,
+        sessions, turn.user_id, knowledge_base_ids, turn.content,
         reserved_tokens=estimate_text_tokens(work_context), include_artifacts=True,
     )
     if work_context:
         plan = await run_in_threadpool(load_context_plan, sessions, turn, bundle, work_context)
     else:
         plan = await run_in_threadpool(load_context_plan, sessions, turn, bundle)
-    log_references(turn, bundle, len(plan.work_context))
+    log_references(turn, bundle, knowledge_base_ids, len(plan.work_context))
     if plan.history_truncated:
         yield encode_event("context", context_notice(plan))
     if bundle.items:
@@ -204,16 +206,18 @@ async def model_events(sessions: SessionFactory, turn: PreparedTurn, result: Tur
 
 
 # 做什么：记录单轮检索的统计与降级原因，不记录问题或资料
-# 入参：生成请求、引用结果和实际采用的背景字符数
+# 入参：生成请求、引用结果、生效的库编号序列和实际采用的背景字符数
 # 返回：无；超时和数据库异常用警告级别记录
-def log_references(turn: PreparedTurn, bundle: ReferenceBundle, work_context_chars: int = 0) -> None:
+def log_references(
+    turn: PreparedTurn, bundle: ReferenceBundle, knowledge_base_ids: Sequence[int], work_context_chars: int,
+) -> None:
     degraded = bundle.reason in ("timeout", "db_error")
     log_level = logging.WARNING if degraded else logging.INFO
     block_bytes = len(bundle.block.encode("utf-8"))
     logger.log(
-        log_level, "知识库检索 | session_id=%s | knowledge_base_id=%s | hit_count=%s | kept_count=%s | "
+        log_level, "知识库检索 | session_id=%s | knowledge_base_ids=%s | hit_count=%s | kept_count=%s | "
         "dropped=%s | block_bytes=%s | elapsed_ms=%.1f | degraded=%s | reason=%s | work_context_chars=%s | artifact_hit_count=%s",
-        turn.session_id, turn.knowledge_base_id, bundle.hit_count, len(bundle.items),
+        turn.session_id, list(knowledge_base_ids), bundle.hit_count, len(bundle.items),
         bundle.dropped, block_bytes, bundle.elapsed_ms, degraded, bundle.reason, work_context_chars, bundle.artifact_hits,
     )
 

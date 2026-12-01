@@ -163,10 +163,10 @@ def count_index_probe_matches(
     with db_session.begin():
         if indexing_document_id is not None:
             return len(retrieval.search_chunks(
-                db_session, owner_id, knowledge_base_id, probe, INDEX_PROBE_TOP_K,
+                db_session, owner_id, [knowledge_base_id], probe, INDEX_PROBE_TOP_K,
                 indexing_document_id=indexing_document_id,
             ))
-        return len(retrieval.search_chunks(db_session, owner_id, knowledge_base_id, probe, INDEX_PROBE_TOP_K))
+        return len(retrieval.search_chunks(db_session, owner_id, [knowledge_base_id], probe, INDEX_PROBE_TOP_K))
 
 
 # 做什么：提交后检索首块正文，连续两次未命中时重建并复检一次

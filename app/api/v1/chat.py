@@ -9,7 +9,7 @@ from app.api.deps import get_access_token
 from app.core.chat import CHAT_SSE_HEADERS
 from app.db import session as database_session
 from app.schemas.auth import UserInfo
-from app.schemas.chat import ChatPageQuery, ChatSendRequest, ChatSessionKnowledgeBaseUpdate
+from app.schemas.chat import ChatPageQuery, ChatSendRequest, ChatSessionKnowledgeBaseUpdate, ChatSessionPlanProjectUpdate
 from app.services import chat_history, chat_knowledge, chat_turns, chat_requests
 from app.services.chat_history import SessionFactory
 from app.services.chat_stream import stream_turn
@@ -83,6 +83,18 @@ def set_session_knowledge_base_endpoint(
     chat_session = chat_knowledge.set_session_knowledge_base(
         sessions, current_user.id, session_id, payload.knowledge_base_id
     )
+    return success(chat_session.model_dump(mode="json"))
+
+
+# 做什么：选择会话按哪个计划检索，或者解除这项选择
+# 入参：会话编号、可为空的计划编号、当前用户和会话工厂
+# 返回：更新后的会话字段；无权或会话忙时返回对应业务错误
+@router.put("/sessions/{session_id}/plan-project", summary="更新会话所选计划")
+def set_session_plan_project_endpoint(
+    session_id: int, payload: ChatSessionPlanProjectUpdate,
+    current_user: UserInfo = Depends(get_chat_user), sessions=Depends(get_chat_sessions),
+) -> dict:
+    chat_session = chat_knowledge.set_session_plan_project(sessions, current_user.id, session_id, payload.project_id)
     return success(chat_session.model_dump(mode="json"))
 
 

@@ -278,3 +278,25 @@ class PlanArtifactChunk(Base):
         server_default=str(IS_NOT_DELETED), comment="软删除标记，零表示正常，一表示删除",
     )
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), comment="创建时间，东八区")
+
+
+class PlanArtifactVersion(Base):
+    """保存成果变更前的标题、正文和格式。"""
+
+    __tablename__ = "plan_artifact_versions"
+    __table_args__ = (
+        UniqueConstraint("artifact_id", "version_no", name="uk_plan_artifact_versions"),
+        Index("idx_plan_artifact_versions_owner", "owner_id", "artifact_id", "version_no"),
+        {"comment": "成果历史版本：保存成果变更前的标题、正文和格式"},
+    )
+
+    id: Mapped[int] = mapped_column(IDENTIFIER_TYPE, primary_key=True, autoincrement=True, comment="版本行编号，自增")
+    artifact_id: Mapped[int] = mapped_column(BigInteger, comment="所属成果编号")
+    owner_id: Mapped[int] = mapped_column(BigInteger, comment=OWNER_COMMENT)
+    version_no: Mapped[int] = mapped_column(Integer, comment="成果内递增版本号，从一开始")
+    title: Mapped[str] = mapped_column(String(ARTIFACT_TITLE_LENGTH), comment="历史标题")
+    content: Mapped[str] = mapped_column(Text().with_variant(MEDIUMTEXT, "mysql"), comment="历史正文")
+    format: Mapped[int] = mapped_column(
+        SmallInteger().with_variant(Integer, "sqlite"), comment="历史格式：一 Markdown，二 纯文本",
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), comment="快照创建时间，东八区")

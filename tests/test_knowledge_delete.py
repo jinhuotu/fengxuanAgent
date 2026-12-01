@@ -48,13 +48,13 @@ def upload_single_chunk(client, headers, base_id=OWNER_BASE_ID) -> int:
 # 做什么：用 SQLite 读取与全文检索相同归属和软删除范围内的测试片段
 # 入参：搜索使用的会话、用户、库、关键词和条数
 # 返回：测试命中记录；仅替换 MySQL 的关键词匹配与评分
-def search_in_sqlite(db_session, owner_id, base_id, query, top_k, *, candidate_limit=None):
+def search_in_sqlite(db_session, owner_id, base_ids, query, top_k, *, candidate_limit=None):
     row_limit = top_k if candidate_limit is None else candidate_limit
     chunk_query = select(
         KnowledgeChunk.id.label("chunk_id"), KnowledgeChunk.document_id, KnowledgeChunk.heading_path,
         KnowledgeChunk.content, KnowledgeChunk.char_start, KnowledgeChunk.char_end,
     ).where(
-        KnowledgeChunk.owner_id == owner_id, KnowledgeChunk.knowledge_base_id == base_id,
+        KnowledgeChunk.owner_id == owner_id, KnowledgeChunk.knowledge_base_id.in_(base_ids),
         KnowledgeChunk.is_deleted == 0, KnowledgeChunk.content.contains(query),
     ).order_by(KnowledgeChunk.id).limit(row_limit)
     return [{**chunk, "score": 1.0} for chunk in db_session.execute(chunk_query).mappings()]
@@ -88,7 +88,7 @@ def test_delete_base_hides_owned_content(knowledge_client, knowledge_sessions, o
         ]
         chunks = query_session.scalars(select(KnowledgeChunk)).all()
         assert len(chunks) == 2 and all(chunk.is_deleted == DELETED for chunk in chunks)
-        assert search_in_sqlite(query_session, OWNER_ID, OWNER_BASE_ID, SEARCH_WORD, 5) == []
+        assert search_in_sqlite(query_session, OWNER_ID, [OWNER_BASE_ID], SEARCH_WORD, 5) == []
 
 
 # 做什么：确认重复删库返回同一个不可见错误
@@ -224,7 +224,7 @@ def test_upload_index_probe_order(monkeypatch, caplog, matches, expected_actions
     with caplog.at_level("INFO", logger=document_store.__name__):
         document_store.verify_search_index_after_upload(session, OWNER_ID, OWNER_BASE_ID, [chunk])
     expected_calls = {
-        "search": call.search(session, OWNER_ID, OWNER_BASE_ID, PROBE_CONTENT[:12], 1),
+        "search": call.search(session, OWNER_ID, [OWNER_BASE_ID], PROBE_CONTENT[:12], 1),
         "sleep": call.sleep(0.2), "rebuild": call.rebuild(session),
     }
     assert actions.mock_calls == [expected_calls[action] for action in expected_actions]

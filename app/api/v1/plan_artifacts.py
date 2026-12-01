@@ -3,6 +3,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
+from app.api.v1.plan_artifact_versions import router as versions_router
 from app.core.plan import ARTIFACT_MAX_PAGE_SIZE, ARTIFACT_PAGE_SIZE
 from app.db.session import get_db
 from app.schemas.auth import UserInfo
@@ -11,6 +12,7 @@ from app.services import plan_artifacts
 from app.utils.response import success
 
 router = APIRouter()
+router.include_router(versions_router)
 
 
 # 做什么：保存手工成果

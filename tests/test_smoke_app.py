@@ -80,7 +80,7 @@ def assert_both_indexes_received_document(sessions, base_id, document_id):
     chunk_count = count_document_chunks(sessions, document_id, deleted=False)
     assert chunk_count > 1, f"文档只切出 {chunk_count} 段，没有走到多段同步的路径"
     with sessions() as db_session:
-        rows = retrieval.search_chunks(db_session, SMOKE_USER_ID, base_id, PROBE_TERM, SEARCH_TOP_K)
+        rows = retrieval.search_chunks(db_session, SMOKE_USER_ID, [base_id], PROBE_TERM, SEARCH_TOP_K)
     scores = [row["score"] for row in rows]
     assert rows and min(scores) > 0, "MySQL 全文检索没有命中"
     assert vector_index.count_points() == chunk_count, "上传后向量点数与切片数不一致"

@@ -228,7 +228,7 @@ def test_selected_base_sends_references_before_first_delta(
     assert calls[1][-1]["content"] == QUESTION
     assert history_items(file_chat_sessions, selected_id)[-2]["content"] == QUESTION
     search_stub.assert_called_once()
-    assert search_stub.call_args.args[1:] == (OWNER_ID, OWN_BASE_ID, QUESTION, 5)
+    assert search_stub.call_args.args[1:] == (OWNER_ID, [OWN_BASE_ID], QUESTION, 5)
 
 
 # 做什么：确认模型流发出的引用在回答收尾后能通过历史接口回读
@@ -270,7 +270,7 @@ def test_low_relevance_chunk_stays_out_of_prompt(rag_client, search_stub, record
 # 做什么：模拟超过默认等待上限的同步查询
 # 入参：任意标准检索参数，替身不执行数据库查询
 # 返回：等待结束后的空命中
-def slow_search(db_session, owner_id, knowledge_base_id, question, top_k, *, candidate_limit=None):
+def slow_search(db_session, owner_id, knowledge_base_ids, question, top_k, *, candidate_limit=None):
     sleep(0.95)
     return []
 

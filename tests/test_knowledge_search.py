@@ -77,19 +77,19 @@ def test_search_hides_inaccessible_bases(
 # 入参：无，采用固定的库编号、用户编号与查询词
 # 返回：无；SQL 结构或绑定参数不符合预期时断言失败
 def test_mysql_search_sql_uses_natural_language_and_bound_parameters() -> None:
-    statement = retrieval.build_search_statement(OWNER_ID, OWNER_BASE_ID, SEARCH_TERM, 5)
-    compiled = statement.compile(dialect=mysql.dialect())
+    statement = retrieval.build_search_statement(OWNER_ID, [OWNER_BASE_ID], SEARCH_TERM, 5)
+    compiled = statement.compile(dialect=mysql.dialect(), compile_kwargs={"render_postcompile": True})
     sql = " ".join(str(compiled).split())
     assert sql.count("MATCH (knowledge_chunks.content) AGAINST (%s IN NATURAL LANGUAGE MODE)") == 2
-    assert "WHERE knowledge_chunks.knowledge_base_id = %s" in sql
+    assert "WHERE knowledge_chunks.knowledge_base_id IN (%s)" in sql
     assert "AND knowledge_chunks.owner_id = %s AND knowledge_chunks.is_deleted = %s" in sql
     assert "ORDER BY score DESC, knowledge_chunks.id ASC LIMIT %s" in sql
     assert SEARCH_TERM not in sql
     assert compiled.positiontup == [
-        "term", "knowledge_base_id_1", "owner_id_1", "is_deleted_1", "term", "top_k",
+        "term", "knowledge_base_id_1_1", "owner_id_1", "is_deleted_1", "term", "top_k",
     ]
     assert compiled.params == {
-        "term": SEARCH_TERM, "knowledge_base_id_1": OWNER_BASE_ID,
+        "term": SEARCH_TERM, "knowledge_base_id_1_1": OWNER_BASE_ID,
         "owner_id_1": OWNER_ID, "is_deleted_1": 0, "top_k": 5,
     }
 
@@ -106,7 +106,7 @@ def test_search_returns_public_chunk_fields(knowledge_client, owner_headers, doc
     response = knowledge_client.post(SEARCH_URL, json={"query": f"  {SEARCH_TERM}\t"}, headers=owner_headers)
     assert response.status_code == 200
     assert response.json() == {"code": 0, "message": "成功", "data": {"items": [chunk], "candidates": 1, "dropped": 0}}
-    assert search_stub.call_args.args[1:] == (OWNER_ID, OWNER_BASE_ID, SEARCH_TERM, 5)
+    assert search_stub.call_args.args[1:] == (OWNER_ID, [OWNER_BASE_ID], SEARCH_TERM, 5)
 
 
 # 做什么：确认无命中返回空列表，并接受去空白后的合法参数上限
@@ -118,7 +118,7 @@ def test_search_returns_empty_items_without_matches(knowledge_client, owner_head
     response = knowledge_client.post(SEARCH_URL, json=payload, headers=owner_headers)
     assert response.status_code == 200
     assert response.json() == {"code": 0, "message": "成功", "data": {"items": [], "candidates": 0, "dropped": 0}}
-    assert search_stub.call_args.args[1:] == (OWNER_ID, OWNER_BASE_ID, search_term, 20)
+    assert search_stub.call_args.args[1:] == (OWNER_ID, [OWNER_BASE_ID], search_term, 20)
 
 
 # 做什么：构造具有真实偏移和评分的候选行

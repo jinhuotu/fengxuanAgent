@@ -94,10 +94,10 @@ def populate_corpus(sessions, knowledge_base_id):
 def collect_questions(db_session, knowledge_base_id, questions, collect_hits):
     selected_questions = {}
     for question in questions:
-        vector_rows = retrieval._vector_search(db_session, SMOKE_USER_ID, knowledge_base_id, question, SEARCH_TOP_K)
+        vector_rows = retrieval._vector_search(db_session, SMOKE_USER_ID, [knowledge_base_id], question, SEARCH_TOP_K)
         scores = [round(row["score"], 4) for row in vector_rows]
         highest_score = scores[0] if scores else None
-        result = retrieval.search_relevant_chunks(db_session, SMOKE_USER_ID, knowledge_base_id, question, SEARCH_TOP_K)
+        result = retrieval.search_relevant_chunks(db_session, SMOKE_USER_ID, [knowledge_base_id], question, SEARCH_TOP_K)
         logger.info("余弦下限冒烟 | knowledge_base_id=%s | 题目=%s | 最高余弦=%s | 前五=%s | 命中=%s",
                     knowledge_base_id, question, highest_score, scores, len(result.hits))
         assert scores, f"{question} 没有向量候选，前五={scores}"
@@ -128,9 +128,9 @@ def test_hybrid_answer_floor_keeps_calibrated_boundary(mysql_sessions, answer_fl
     failures = []
     with mysql_sessions() as db_session:
         for question, lower, upper, expected_hit in BOUNDARY_CASES:
-            vector_rows = retrieval._vector_search(db_session, SMOKE_USER_ID, knowledge_base_id, question, candidate_limit)
+            vector_rows = retrieval._vector_search(db_session, SMOKE_USER_ID, [knowledge_base_id], question, candidate_limit)
             score = vector_rows[0]["score"] if vector_rows else None
-            result = retrieval.search_relevant_chunks(db_session, SMOKE_USER_ID, knowledge_base_id, question, RAG_TOP_K)
+            result = retrieval.search_relevant_chunks(db_session, SMOKE_USER_ID, [knowledge_base_id], question, RAG_TOP_K)
             details = f"{question} | 最高余弦={score} | 区间=[{lower}, {upper}] | 命中={len(result.hits)} | 期望={expected_hit}"
             logger.info("余弦边界冒烟 | knowledge_base_id=%s | %s", knowledge_base_id, details)
             if score is None or not lower <= score <= upper or bool(result.hits) != expected_hit:

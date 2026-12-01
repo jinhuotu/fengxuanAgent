@@ -24,6 +24,12 @@ class ChatSessionKnowledgeBaseUpdate(BaseModel):
     knowledge_base_id: int | None
 
 
+class ChatSessionPlanProjectUpdate(BaseModel):
+    """选择一个计划，或解除会话的计划选择。"""
+
+    project_id: int | None
+
+
 class ChatSessionItem(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: int
@@ -34,6 +40,7 @@ class ChatSessionItem(BaseModel):
     active_request_id: str | None
     generation_expires_at: datetime | None
     knowledge_base_id: int | None = None
+    plan_project_id: int | None = None
 
 
 class ChatMessageReference(BaseModel):
@@ -93,6 +100,7 @@ class PreparedTurn(BaseModel):
     history_version: int
     content: str
     knowledge_base_id: int | None = None
+    plan_project_id: int | None = None
 
 
 class ChatRequestResult(BaseModel):

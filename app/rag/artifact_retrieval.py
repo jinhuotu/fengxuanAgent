@@ -1,16 +1,47 @@
-"""查询成果向量，再从数据库校验归属、删除标记及原文位置。"""
-from sqlalchemy import select
+"""按关键词或向量检索本人可见的成果切片。"""
+from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
+from sqlalchemy import Float, Integer, Select, String, bindparam, literal_column, select, text, type_coerce
+from sqlalchemy.engine import RowMapping
 from sqlalchemy.orm import Session
 
 from app.core.chat import ReferenceSource
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.core.logging import get_logger
-from app.core.plan import ARTIFACT_HEADING_SEPARATOR, ARTIFACT_REFERENCE_LIMIT, ARTIFACT_VECTOR_CANDIDATE_MULTIPLIER
+from app.core.plan import ARTIFACT_HEADING_SEPARATOR, ARTIFACT_REFERENCE_LIMIT
 from app.models.plan import IS_NOT_DELETED, PlanArtifact, PlanArtifactChunk
 from app.rag import artifact_index, retrieval, vector_index
 from app.rag.vector_index import VectorHit
 
 logger = get_logger(__name__)
+NATURAL_LANGUAGE_MATCH = (
+    "MATCH (plan_artifact_chunks.heading_path, plan_artifact_chunks.content) AGAINST (:term IN NATURAL LANGUAGE MODE)"
+)
+
+
+# 做什么：构造两路共用的成果归属和删除过滤
+# 入参：当前用户编号
+# 返回：仅选本人未删除成果及切片的查询
+def _artifact_rows(owner_id: int) -> Select:
+    return select(
+        PlanArtifactChunk.id.label("chunk_id"), PlanArtifactChunk.artifact_id,
+        PlanArtifactChunk.heading_path, PlanArtifactChunk.content, PlanArtifactChunk.char_start,
+        PlanArtifactChunk.char_end, PlanArtifact.title,
+    ).join(PlanArtifact, PlanArtifact.id == PlanArtifactChunk.artifact_id).where(
+        PlanArtifactChunk.owner_id == owner_id, PlanArtifact.owner_id == owner_id,
+        PlanArtifactChunk.is_deleted == IS_NOT_DELETED, PlanArtifact.is_deleted == IS_NOT_DELETED,
+    )
+
+
+# 做什么：统一两路候选字段，并以成果当前标题为准
+# 入参：查询结果行和通道的原始分数
+# 返回：用于对话引用的成果候选映射
+def _artifact_candidate(row: RowMapping, score: float) -> dict:
+    candidate = dict(row)
+    title = candidate.pop("title")
+    indexed_title, _, paragraph = row["heading_path"].rpartition(ARTIFACT_HEADING_SEPARATOR)
+    if indexed_title != title:
+        candidate["heading_path"] = f"{title}{ARTIFACT_HEADING_SEPARATOR}{paragraph}"
+    return {**candidate, "source_kind": ReferenceSource.ARTIFACT.value, "score": score}
 
 
 # 做什么：按命中编号一次性校验切片与所属成果并组装候选
@@ -18,47 +49,89 @@ logger = get_logger(__name__)
 # 返回：保持向量排序的命中；跨用户、已删除及陈旧编号被丢弃
 def _load_artifact_hits(db_session: Session, owner_id: int, hits: list[VectorHit]) -> list[dict]:
     chunk_ids = [hit.chunk_id for hit in hits]
-    statement = select(
-        PlanArtifactChunk.id.label("chunk_id"), PlanArtifactChunk.artifact_id,
-        PlanArtifactChunk.heading_path, PlanArtifactChunk.content, PlanArtifactChunk.char_start,
-        PlanArtifactChunk.char_end, PlanArtifact.title,
-    ).join(PlanArtifact, PlanArtifact.id == PlanArtifactChunk.artifact_id).where(
-        PlanArtifactChunk.id.in_(chunk_ids),
-        PlanArtifactChunk.owner_id == owner_id, PlanArtifact.owner_id == owner_id,
-        PlanArtifactChunk.is_deleted == IS_NOT_DELETED, PlanArtifact.is_deleted == IS_NOT_DELETED,
-    )
+    statement = _artifact_rows(owner_id).where(PlanArtifactChunk.id.in_(chunk_ids))
     rows = {row["chunk_id"]: row for row in db_session.execute(statement).mappings()}
     candidates = []
     for hit in hits:
         row = rows.get(hit.chunk_id)
-        if row is None:
-            continue
-        candidate = dict(row)
-        title = candidate.pop("title")
-        indexed_title, _, paragraph = row["heading_path"].rpartition(ARTIFACT_HEADING_SEPARATOR)
-        if indexed_title != title:
-            candidate["heading_path"] = f"{title}{ARTIFACT_HEADING_SEPARATOR}{paragraph}"
-        candidates.append({**candidate, "source_kind": ReferenceSource.ARTIFACT.value, "score": hit.score})
+        if row is not None:
+            candidates.append(_artifact_candidate(row, hit.score))
     return candidates
 
 
-# 做什么：按与文档一致的向量分数门槛查找本人相关成果
+# 做什么：按标题和正文的 MySQL 全文分数召回成果切片
+# 入参：数据库会话、用户编号、原问题和候选上限
+# 返回：按原始分数降序的候选；非 MySQL 返回空列表
+def _keyword_candidates(db_session: Session, owner_id: int, query: str, limit: int) -> list[dict]:
+    if db_session.get_bind().dialect.name != "mysql":
+        return []
+    # 新手注意：全文索引像给标题和正文一起编目录；查询词通过绑定参数填入。
+    term = bindparam("term", value=query, type_=String())
+    match_expression = type_coerce(text(NATURAL_LANGUAGE_MATCH).bindparams(term), Float())
+    statement = (
+        _artifact_rows(owner_id).add_columns(match_expression.label("score")).where(match_expression)
+        .order_by(literal_column("score").desc(), PlanArtifactChunk.id.asc())
+        .limit(bindparam("candidate_limit", value=limit, type_=Integer()))
+    )
+    return [_artifact_candidate(row, row["score"]) for row in db_session.execute(statement).mappings()]
+
+
+# 做什么：召回相似的成果向量，再回库确认可见性
+# 入参：数据库会话、用户编号、原问题和候选上限
+# 返回：按原始余弦分数降序的候选；查询异常交给调用者
+def _vector_candidates(db_session: Session, owner_id: int, query: str, limit: int) -> list[dict]:
+    query_vector = vector_index.embed_query(query)
+    hits = artifact_index.search_artifact_vectors(owner_id, query_vector, limit)
+    if not hits:
+        return []
+    ordered_hits = sorted(hits, key=lambda hit: hit.score, reverse=True)
+    return _load_artifact_hits(db_session, owner_id, ordered_hits)
+
+
+# 做什么：使用文档的探针优先级和关键词门槛过滤成果
+# 入参：关键词候选、原问题、结果上限和共享配置
+# 返回：通过绝对和相对门槛、按探针优先的候选
+def _filter_keywords(candidates: list[dict], query: str, top_k: int, settings: Settings) -> list[dict]:
+    probe = retrieval.choose_probe(query, [candidate["content"] for candidate in candidates])
+    return retrieval.select_relevant_hits(
+        candidates, top_k, settings.search_min_score_ratio, settings.search_min_score_absolute, probe=probe,
+    )
+
+
+# 做什么：按配置选择成果检索模式，并对向量服务故障降级
+# 入参：数据库会话、用户编号、原问题、请求条数和共享配置
+# 返回：有界成果候选；非服务故障交给外层记录
+def _search_by_mode(db_session: Session, owner_id: int, question: str, top_k: int, settings: Settings) -> list[dict]:
+    mode = settings.vector_retrieval_mode if settings.vector_enabled else "keyword"
+    limit = retrieval._candidate_limit(top_k)
+    result_limit = min(top_k, ARTIFACT_REFERENCE_LIMIT)
+    if mode == "keyword":
+        keyword_rows = _keyword_candidates(db_session, owner_id, question, limit)
+        return _filter_keywords(keyword_rows, question, result_limit, settings)
+    try:
+        vector_rows = _vector_candidates(db_session, owner_id, question, limit)
+    except (ResponseHandlingException, UnexpectedResponse) as error:
+        if not retrieval._vector_service_unavailable(error):
+            raise
+        logger.warning("成果向量降级 | owner_id=%s | error_type=%s", owner_id, type(error).__name__)
+        keyword_rows = _keyword_candidates(db_session, owner_id, question, limit)
+        return _filter_keywords(keyword_rows, question, result_limit, settings)
+    if mode == "vector":
+        if not vector_rows or vector_rows[0]["score"] < settings.vector_answer_floor:
+            return []
+        return retrieval._filter_vector(vector_rows, result_limit, settings.vector_min_score_ratio)
+    keyword_rows = _keyword_candidates(db_session, owner_id, question, limit)
+    return retrieval._fuse_candidates(keyword_rows, vector_rows, result_limit, settings.search_min_score_ratio)
+
+
+# 做什么：查找当前用户可引用的成果
 # 入参：数据库会话、用户编号、当前问题和请求的候选条数
-# 返回：至多两条有效切片；关闭向量、无命中或异常时为空
+# 返回：至多两条有效切片；无命中或无法检索时为空
 def search_artifacts(db_session: Session, owner_id: int, question: str, top_k: int) -> list[dict]:
-    settings = get_settings()
-    if not settings.vector_enabled:
+    if top_k <= 0:
         return []
     try:
-        query_vector = vector_index.embed_query(question)
-        hits = artifact_index.search_artifact_vectors(owner_id, query_vector, top_k * ARTIFACT_VECTOR_CANDIDATE_MULTIPLIER)
-        if not hits:
-            return []
-        ordered_hits = sorted(hits, key=lambda hit: hit.score, reverse=True)
-        candidates = _load_artifact_hits(db_session, owner_id, ordered_hits)
-        if not candidates or candidates[0]["score"] < settings.vector_answer_floor:
-            return []
-        return retrieval._filter_vector(candidates, min(top_k, ARTIFACT_REFERENCE_LIMIT), settings.vector_min_score_ratio)
+        return _search_by_mode(db_session, owner_id, question, top_k, get_settings())
     except Exception as error:
-        logger.warning("成果检索降级 | owner_id=%s | error_type=%s", owner_id, type(error).__name__)
+        logger.warning("成果检索失败 | owner_id=%s | error_type=%s", owner_id, type(error).__name__)
         return []

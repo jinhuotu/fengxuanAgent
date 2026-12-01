@@ -358,7 +358,7 @@ def test_indexing_document_is_hidden_from_vector_retrieval(
     assert document["status"] == DocumentStatus.READY
     with knowledge_sessions() as db_session:
         chunk_id = db_session.scalar(select(KnowledgeChunk.id))
-        hits = retrieval._chunk_rows_by_ids(db_session, OWNER_ID, OWNER_BASE_ID, [chunk_id])
+        hits = retrieval._chunk_rows_by_ids(db_session, OWNER_ID, [OWNER_BASE_ID], [chunk_id])
         assert list(hits) == [chunk_id]
 
 
@@ -369,4 +369,4 @@ def verify_indexing_visibility(sessions, claim, drafts):
     with sessions() as db_session:
         chunk_id = db_session.scalar(select(KnowledgeChunk.id))
         assert chunk_id is not None
-        assert retrieval._chunk_rows_by_ids(db_session, claim.owner_id, claim.base_id, [chunk_id]) == {}
+        assert retrieval._chunk_rows_by_ids(db_session, claim.owner_id, [claim.base_id], [chunk_id]) == {}
