@@ -34,3 +34,6 @@ Thumbs.db
 # 评测运行产物：语料编号随环境不同，批次明细是本地库快照，不进版本库
 /evals/corpus.json
 /evals/runs/
+# 冒烟产物：只用于本机临时验证，正式批次落盘到 reports/ 下按批次命名
+/evals/reports/smoke.md
+/evals/reports/smoke.json
