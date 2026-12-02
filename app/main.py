@@ -27,6 +27,7 @@ from app.core.config import get_settings
 from app.core.errors import register_exception_handlers
 from app.core.logging import bind_request_id, get_logger, release_request_id, setup_logging
 from app.db import session as database_session
+from app.services.agent_recovery import agent_recovery_lifespan
 from app.services.chat_recovery import recovery_lifespan
 from app.services.chat_prewarm import prewarm_lifespan
 from app.services.document_tasks import worker_lifespan
@@ -39,7 +40,7 @@ setup_logging(settings.app_env)
 logger = get_logger(__name__)
 
 
-# 做什么：记录启停并托管对话恢复、对话预热和文档后台任务
+# 做什么：记录启停并托管对话恢复、遗留工单恢复、对话预热和文档后台任务
 # 入参：app 由 FastAPI 传入
 # 返回：异步上下文管理器
 # 恢复扫描在后台连接数据库，故障不阻塞启动，由 /health 继续报告数据库状态。
@@ -49,6 +50,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.media_health = await to_thread.run_sync(inspect_media_health, settings)
     async with (
         recovery_lifespan(database_session.SessionLocal),
+        agent_recovery_lifespan(database_session.SessionLocal),
         prewarm_lifespan() as prewarm_queue,
         worker_lifespan(database_session.SessionLocal) as document_worker_status,
     ):

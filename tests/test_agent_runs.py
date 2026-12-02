@@ -143,12 +143,13 @@ def test_archived_draft_matches_saved_answer(
 ):
     monkeypatch.setattr(chat_stream, "stream_model", model_with_usage)
     events = submit_question(rag_client, planned_session)
-    step, done = events[-3][1], events[-2][1]
+    step = next(payload for name, payload in events if name == "agent_step" and payload["seq"] == 3 and payload["status"] == "ok")
+    done = dict(events)["agent_done"]
     artifact_id = step["artifact_id"]
     assert artifact_id is not None and artifact_id == done["artifact_id"]
     detail = replay(rag_client, events)
     draft = detail["steps"][2]
-    assert [row["artifact_id"] for row in detail["steps"]] == [None, None, artifact_id]
+    assert [row["artifact_id"] for row in detail["steps"]] == [None, None, artifact_id, None]
     assert (draft["prompt_tokens"], draft["completion_tokens"]) == (140, 41)
     assert (detail["run"]["prompt_tokens"], detail["run"]["completion_tokens"]) == (75, 29)
     with file_chat_sessions() as db_session:
@@ -245,7 +246,8 @@ def test_draft_link_failure_retires_unlinked_archive(
 ):
     monkeypatch.setattr(agent_draft, "link_step_artifact", Mock(side_effect=SQLAlchemyError("写入失败")))
     events = submit_question(rag_client, planned_session)
-    step, done = events[-3][1], events[-2][1]
+    step = next(payload for name, payload in events if name == "agent_step" and payload["seq"] == 3 and payload["status"] == "ok")
+    done = dict(events)["agent_done"]
     content = dict(events)["delta"]["content"]
     assert step["status"] == "ok" and step["summary"] == DRAFT_UNARCHIVED.format(characters=len(content))
     assert done["artifact_id"] is None and events[-1][0] == "completed"

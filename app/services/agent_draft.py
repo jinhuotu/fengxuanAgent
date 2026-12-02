@@ -18,6 +18,7 @@ from app.schemas.plan import ArtifactFromMessage
 from app.services.agent_pipeline import ActiveStep, PipelineEvent, PipelineOutcome, elapsed_since, run_done_event, step_event
 from app.services.agent_runs import finish_run, finish_step, link_step_artifact, load_run_detail, start_step, step_links_artifact
 from app.services.chat_history import SessionFactory
+from app.services.agent_verify import run_verification
 from app.services.plan_artifacts import create_artifact_from_message, delete_artifact
 
 logger = get_logger(__name__)
@@ -187,8 +188,9 @@ def finish_draft(
 def finish_draft_run(
     sessions: SessionFactory, outcome: PipelineOutcome, status: AgentRunStatus, artifact_id: int | None,
 ) -> PipelineEvent | None:
-    reason = outcome.reason if status == AgentRunStatus.SUCCEEDED else None
-    if reason is not None:
+    # 失败和中断同样保留降级原因，只有成功才把终态改为降级。
+    reason = outcome.reason
+    if reason is not None and status == AgentRunStatus.SUCCEEDED:
         status = AgentRunStatus.DEGRADED
     elapsed_ms = elapsed_since(outcome.run_started_at)
     usage = outcome.brief_usage
@@ -216,6 +218,8 @@ def finalize_draft(
     except Exception as error:
         log_draft_failure(outcome.run_id, turn.user_id, error)
     events = [step_frame] if step_frame is not None else []
+    if status == AgentRunStatus.SUCCEEDED:
+        events.extend(run_verification(sessions, turn, outcome, result.content, result.references))
     try:
         done_frame = finish_draft_run(sessions, outcome, status, artifact_id)
         if done_frame is not None:

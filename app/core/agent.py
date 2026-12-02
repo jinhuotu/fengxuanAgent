@@ -2,11 +2,12 @@
 from enum import IntEnum
 
 MILLISECONDS_PER_SECOND = 1000
-AGENT_STEP_TOTAL = 3
+AGENT_STEP_TOTAL = 4
 PIPELINE_STEP_SHARE = 2
 BRIEF_SEQUENCE = 1
 RETRIEVE_SEQUENCE = 2
 DRAFT_SEQUENCE = 3
+VERIFY_SEQUENCE = 4
 BRIEF_QUESTION_LIMIT = 3
 BRIEF_QUERY_LENGTH = 30
 BRIEF_INPUT_LENGTH = 4000
@@ -33,6 +34,13 @@ DRAFT_ARCHIVED = "起草完成：{characters} 字，已存档为成果"
 DRAFT_UNARCHIVED = "起草完成：{characters} 字，未存档"
 DRAFT_FAILED = "起草未完成"
 DRAFT_INTERRUPTED = "起草中断"
+STEP_INTERRUPTED = "编排中断"
+VERIFY_OK = "核对完成：{} 条引用均有据"
+VERIFY_MISSING = "核对完成：{} 处引用无对应资料"
+VERIFY_UNCITED = "核对完成：{} 条引用有据，{} 条资料未引用"
+VERIFY_MIXED = "核对完成：{} 处引用无对应资料，{} 条资料未引用"
+VERIFY_NO_MARKS = "核对完成：回答未标注引用，{} 条资料未引用"
+VERIFY_SKIPPED = "核对跳过：本轮没有可核对资料"
 
 
 class AgentRunKind(IntEnum):

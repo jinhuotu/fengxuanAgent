@@ -103,6 +103,11 @@ class Settings(BaseSettings):
     chat_recovery_enabled: bool = True
     chat_recovery_interval_seconds: float = Field(default=30, ge=0.1, le=3600)
     chat_recovery_batch_size: int = Field(default=100, ge=1, le=500)
+    agent_recovery_enabled: bool = True
+    agent_recovery_interval_seconds: float = Field(default=60, ge=5, le=3600)
+    # 宽限期需大于取材与主回答时限之和的两倍。
+    agent_run_stale_seconds: int = Field(default=300, ge=60, le=86400)
+    agent_recovery_batch_size: int = Field(default=50, ge=1, le=500)
     chat_global_concurrency_limit: int = Field(default=10, ge=1)
     # 应用采用的兼容预算窗口，可低于供应商上限；不是自动探测的模型容量。
     llm_context_window_tokens: int = Field(default=32768, gt=0)
