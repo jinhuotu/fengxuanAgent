@@ -27,6 +27,7 @@ BRIEF_INVALID = "brief_invalid"
 BRIEF_UNAVAILABLE = "brief_unavailable"
 RETRIEVAL_FAILED = "retrieval_failed"
 EMPTY_EVIDENCE = "empty_evidence"
+CITATION_OUT_OF_RANGE = "citation_out_of_range"
 PIPELINE_TIMEOUT = "timeout"
 FIRST_ATTEMPT = 1
 DRAFT_SUCCEEDED = "起草完成：{characters} 字"

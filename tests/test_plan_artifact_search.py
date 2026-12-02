@@ -223,7 +223,8 @@ def test_disabled_vectors_keep_keyword_path(file_chat_sessions, monkeypatch):
     monkeypatch.setattr(retrieval, "search_chunks", keyword_search)
     bundle = asyncio.run(context.collect_references(file_chat_sessions, OWNER_ID, [DOCUMENT_BASE_ID], QUESTION))
     assert bundle.artifact_hits == 0 and bundle.hit_count == 1
-    assert bundle.block == "[1] 工艺文档 > 第1段\n按炉温记录调整。"
+    assert bundle.block == "[1] 工艺文档 > 第1段\n按炉温记录调整。" + "\n\n" + (
+        context.REFERENCE_COUNT_NOTICE.format(count=1))
     keyword_search.assert_called_once()
     embed.assert_not_called()
 

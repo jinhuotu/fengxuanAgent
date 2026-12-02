@@ -18,6 +18,7 @@ from app.main import app
 from app.models.chat import ChatSession
 from app.models.knowledge import KnowledgeBase
 from app.rag import retrieval
+from app.rag.context import REFERENCE_COUNT_NOTICE
 from app.schemas.chat import TurnResult
 from app.services import chat_stream
 from app.services.chat_turns import finish_turn, prepare_turn
@@ -221,10 +222,11 @@ def test_selected_base_sends_references_before_first_delta(
     plans, calls = recorded_generation
     selected_plan, plain_plan = plans
     assert selected_plan.messages == plain_plan.messages and len(plain_plan.messages) == 2
-    assert selected_plan.reference_block == f"[1] {REFERENCE['heading_path']}\n{REFERENCE_CONTENT}"
+    notice = REFERENCE_COUNT_NOTICE.format(count=1)
+    assert selected_plan.reference_block == f"[1] {REFERENCE['heading_path']}\n{REFERENCE_CONTENT}\n\n{notice}"
     assert selected_plan.reference_bytes == len(selected_plan.reference_block.encode("utf-8"))
     assert calls[0][:-1] == calls[1][:-1]
-    assert calls[0][-1]["content"].endswith(f"{REFERENCE_CONTENT}\n\n我的问题：\n{QUESTION}")
+    assert calls[0][-1]["content"].endswith(f"{REFERENCE_CONTENT}\n\n{notice}\n\n我的问题：\n{QUESTION}")
     assert calls[1][-1]["content"] == QUESTION
     assert history_items(file_chat_sessions, selected_id)[-2]["content"] == QUESTION
     search_stub.assert_called_once()

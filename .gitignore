@@ -30,3 +30,7 @@ Thumbs.db
 
 # 知识库待处理原件和可重试原件
 /var/knowledge_uploads/
+
+# 评测运行产物：语料编号随环境不同，批次明细是本地库快照，不进版本库
+/evals/corpus.json
+/evals/runs/

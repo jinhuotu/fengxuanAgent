@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from time import monotonic
 
 from app.core.agent import (
-    BRIEF_DETAIL_LENGTH, VERIFY_MISSING, VERIFY_MIXED, VERIFY_NO_MARKS, VERIFY_OK,
+    BRIEF_DETAIL_LENGTH, CITATION_OUT_OF_RANGE, VERIFY_MISSING, VERIFY_MIXED, VERIFY_NO_MARKS, VERIFY_OK,
     VERIFY_SEQUENCE, VERIFY_SKIPPED, VERIFY_UNCITED, AgentRole, AgentStepStatus,
 )
 from app.schemas.chat import PreparedTurn
@@ -84,6 +84,14 @@ def serialize_verdicts(report: dict) -> str:
     return detail
 
 
+# 做什么：把越界编号翻译成工单降级原因
+# 入参：引用完整性报告
+# 返回：有编号对不上资料时返回降级原因，否则 None
+def citation_degrade_reason(report: dict) -> str | None:
+    # 新手注意：越界编号是硬失败，不能只在摘要里提一句就跟成功一起收尾。
+    return CITATION_OUT_OF_RANGE if report["missing"] else None
+
+
 # 做什么：登记核对、保存报告，并返回实际写入工序对应的事件
 # 入参：会话工厂、对话轮次、工单交接、回答正文与实际编号资料
 # 返回：已产生的事件；异常仅记安全告警，不阻断工单收尾
@@ -99,6 +107,9 @@ def run_verification(
         events.append(("agent_step", step_event(outcome.run_id, step, AgentStepStatus.RUNNING)))
         report = collect_verdicts(content, references)
         status, summary = summarize_verdicts(report)
+        # 取材原因优先保留；越界只补空位，工单收尾时按降级处理。
+        if outcome.reason is None:
+            outcome.reason = citation_degrade_reason(report)
         detail = serialize_verdicts(report)
         elapsed_ms = elapsed_since(started_at)
         if finish_step(sessions, step_id, status, summary, detail, elapsed_ms, artifact_id=None):

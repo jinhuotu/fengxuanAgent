@@ -1,0 +1,25 @@
+{"case_id":"cite-01","project_ref":"eval","expect":"citations","question":"青铜器除锈前，锈层按厚度分成哪几个等级？","note":"对应除锈规程第一节，三级分级"}
+{"case_id":"cite-02","project_ref":"eval","expect":"citations","question":"青铜器化学除锈用的 EDTA 二钠浓度是多少，单次浸泡最长多久？","note":"对应除锈规程第三节第 1、3 条，两个数字都要命中"}
+{"case_id":"cite-03","project_ref":"eval","expect":"citations","question":"青铜器化学除锈累计浸泡时间超过上限后要如何处理？","note":"对应第三节第 4 条，60 分钟与停置 24 小时"}
+{"case_id":"cite-04","project_ref":"eval","expect":"citations","question":"青铜器封护前用的缓蚀剂是什么，浓度多少？","note":"对应第四节第 1 条，BTA 1% 乙醇"}
+{"case_id":"cite-05","project_ref":"eval","expect":"citations","question":"青铜器除锈前后称重的精度和间隔要求是什么？","note":"对应第五节第 1 条，0.01 克与 12 小时"}
+{"case_id":"cite-06","project_ref":"eval","expect":"citations","question":"纸质档案平均 pH 低于多少必须进入脱酸流程？","note":"对应脱酸流程第一节第 3 条，5.0"}
+{"case_id":"cite-07","project_ref":"eval","expect":"citations","question":"纸质档案脱酸的浸泡温度和单页浸泡时间分别要求多少？","note":"对应第二节第 2 条，20 摄氏度与 20 分钟"}
+{"case_id":"cite-08","project_ref":"eval","expect":"citations","question":"纸质档案修补时补纸搭边宽度是多少，虫蛀孔洞如何区分处理？","note":"对应第三节第 3、4 条，3 至 5 毫米与 2 毫米分界"}
+{"case_id":"cite-09","project_ref":"eval","expect":"citations","question":"纸质档案干燥压平的环境条件和时长要求是什么？","note":"对应第四节第 1、2 条，温湿度与 24 小时"}
+{"case_id":"cite-10","project_ref":"eval","expect":"citations","question":"纸质档案脱酸处理后 pH 应达到什么区间才算合格？","note":"对应第五节第 1 条，6.5 至 7.5"}
+{"case_id":"cite-11","project_ref":"eval","expect":"citations","question":"纸质类库房的温湿度控制范围是多少？","note":"对应库房规范第一节第 2 条，45% 至 55%、16 至 20 摄氏度"}
+{"case_id":"cite-12","project_ref":"eval","expect":"citations","question":"库房人工巡检每天几次，分别在什么时间？梅雨季节有什么变化？","note":"对应第二节第 2、3 条，9 时 15 时，梅雨加 20 时"}
+{"case_id":"cite-13","project_ref":"eval","expect":"citations","question":"库房一级告警的判定条件和到场时限是什么？","note":"对应第三节第 1、4 条，正负 10% 持续 2 小时、30 分钟"}
+{"case_id":"cite-14","project_ref":"eval","expect":"citations","question":"纸质展品的照度上限和年曝光量上限分别是多少？","note":"对应照明要求第一节第 1 条与第三节第 1 条，50 勒克斯与 50000 勒克斯小时"}
+{"case_id":"cite-15","project_ref":"eval","expect":"citations","question":"展陈光源的紫外限值是多少，多久测量一次？","note":"对应第二节第 1 条与第四节第 1 条，75 微瓦每流明、每季度"}
+{"case_id":"cite-16","project_ref":"eval","expect":"citations","question":"修复档案的照片在像素、角度和同框物品上有什么要求？","note":"对应影像记录第 2、3、4 条，3000 万像素、四向 45 度、色卡与比例尺"}
+{"case_id":"cite-17","project_ref":"eval","expect":"citations","question":"修复档案验收合格后多久必须归档，第三方复核比例是多少？","note":"对应复核与归档第 1、3 条，7 个工作日与 20%"}
+{"case_id":"cite-18","project_ref":"eval","expect":"citations","question":"一份纸质档案脱酸修补完成到入库存放，需要同时满足哪两类环境指标？","note":"跨文档：脱酸流程第四节干燥条件 + 库房规范第一节纸质阈值"}
+{"case_id":"open-01","project_ref":"eval","expect":"open","question":"如果要给一批民国纸质档案做抢救性修复，你会怎么安排整体顺序？","note":"方案类，不要求逐条标注，只记终态与标注数"}
+{"case_id":"open-02","project_ref":"eval","expect":"open","question":"这几份规程在记录留存方面有哪些共同要求？","note":"综述类，跨多文档，不计入引用指标"}
+{"case_id":"open-03","project_ref":"eval","expect":"open","question":"要提升库房长期保存水平，你会优先做哪三件事？","note":"开放建议类，不计入引用指标"}
+{"case_id":"empty-01","project_ref":"eval","expect":"empty_evidence","question":"青铜器鎏金层的厚度检测标准是多少微米？","note":"语料无鎏金内容，期望零命中并明确说明查不到"}
+{"case_id":"empty-02","project_ref":"eval","expect":"empty_evidence","question":"纸质档案虫霉熏蒸的药剂配比和密闭时间是多少？","note":"语料无熏蒸内容，期望零命中"}
+{"case_id":"empty-03","project_ref":"eval","expect":"empty_evidence","question":"库房气体灭火系统的设计浓度是多少？","note":"语料无消防内容，期望零命中"}
+{"case_id":"empty-04","project_ref":"eval","expect":"empty_evidence","question":"修复用超纯水的电阻率要求是多少兆欧厘米？","note":"语料只提去离子水，无电阻率指标，期望零命中"}

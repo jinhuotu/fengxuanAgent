@@ -10,7 +10,9 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.requests import ClientDisconnect
 
-from app.core.agent import DRAFT_FAILED, DRAFT_UNARCHIVED, EMPTY_EVIDENCE, AgentRole, AgentRunStatus, AgentStepStatus
+from app.core.agent import (
+    CITATION_OUT_OF_RANGE, DRAFT_FAILED, DRAFT_UNARCHIVED, EMPTY_EVIDENCE, AgentRole, AgentRunStatus, AgentStepStatus,
+)
 from app.core.config import get_settings
 from app.core.security import create_access_token
 from app.llm import brief
@@ -337,6 +339,26 @@ def test_zero_hits_keeps_empty_notice_and_degrades(rag_client, planned_session, 
     assert dict(events)["agent_done"]["step_count"] == 4
     assert detail["steps"][2]["artifact_id"] == dict(events)["agent_done"]["artifact_id"]
     assert detail["steps"][2]["artifact_id"] is not None
+
+
+# 做什么：确认回答写了超出资料条数的编号时，工单按越界降级而不是记成功
+# 入参：已选计划、单条命中、取材替身与只会写 [5] 的生成替身
+# 返回：无；工单仍成功、原因丢失或核对摘要不报越界时失败
+def test_out_of_range_citation_degrades_run(rag_client, planned_session, brief_model, search_stub, monkeypatch):
+    # 只给一条资料却写 [5]，复现实跑里 cite-04/cite-06 的越界形态。
+    async def answer_with_missing_mark(history, question):
+        yield ModelChunk.model_validate({
+            "choices": [{"delta": {"content": "按段记录温度[5]。"}, "finish_reason": "stop"}],
+        })
+
+    monkeypatch.setattr(chat_stream, "stream_model", answer_with_missing_mark)
+    events = submit_question(rag_client, planned_session)
+    detail = replay(rag_client, events)
+    assert (detail["run"]["status"], detail["run"]["degrade_reason"]) == (
+        AgentRunStatus.DEGRADED, CITATION_OUT_OF_RANGE)
+    # 一条资料都没被引用，所以摘要同时报"未引用"。
+    assert detail["steps"][3]["summary"] == "核对完成：1 处引用无对应资料，1 条资料未引用"
+    assert dict(events)["agent_done"]["degrade_reason"] == CITATION_OUT_OF_RANGE
 
 
 # 做什么：验证编排按计划多库检索时引用编号连续，不只依赖关闭编排后的路径

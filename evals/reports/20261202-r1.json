@@ -1,0 +1,167 @@
+{
+  "batch_id": "20261202-r1",
+  "generated_at": "2026-12-02T12:31:39",
+  "execution_count": 75,
+  "case_count": 25,
+  "attempt_counts": {
+    "cite-01": 3,
+    "cite-02": 3,
+    "cite-03": 3,
+    "cite-04": 3,
+    "cite-05": 3,
+    "cite-06": 3,
+    "cite-07": 3,
+    "cite-08": 3,
+    "cite-09": 3,
+    "cite-10": 3,
+    "cite-11": 3,
+    "cite-12": 3,
+    "cite-13": 3,
+    "cite-14": 3,
+    "cite-15": 3,
+    "cite-16": 3,
+    "cite-17": 3,
+    "cite-18": 3,
+    "open-01": 3,
+    "open-02": 3,
+    "open-03": 3,
+    "empty-01": 3,
+    "empty-02": 3,
+    "empty-03": 3,
+    "empty-04": 3
+  },
+  "models": [
+    "deepseek-flash"
+  ],
+  "A": {
+    "success_count": 74,
+    "degraded_count": 1,
+    "failed_count": 0,
+    "interrupted_count": 0,
+    "success_rate": 0.9866666666666667,
+    "degraded_rate": 0.013333333333333334,
+    "failed_rate": 0.0,
+    "interrupted_rate": 0.0,
+    "four_step_rate": 1.0,
+    "verify_execution_rate": 1.0,
+    "p50_ms": 5469.0,
+    "p90_ms": 7330.400000000002
+  },
+  "B": {
+    "eligible_count": 54,
+    "annotation_rate": 1.0,
+    "precision": 1.0,
+    "out_of_range_rate": 0.0,
+    "utilization": 0.388,
+    "no_violation_rate": 1.0,
+    "full_pass_rate": 0.018518518518518517,
+    "zero_annotation_rate": 0.0,
+    "skip_rate": 0.0
+  },
+  "C": {
+    "status_agreement": 0.9866666666666667,
+    "citation_agreement": 0.96,
+    "largest_cited_ranges": [
+      {
+        "case_id": "cite-06",
+        "range": 3
+      },
+      {
+        "case_id": "cite-11",
+        "range": 2
+      },
+      {
+        "case_id": "cite-17",
+        "range": 2
+      }
+    ]
+  },
+  "D": {
+    "mean_tokens": 339.7027027027027,
+    "token_sample_count": 74,
+    "role_time_share": {
+      "取材": 0.16480311690457233,
+      "查资料": 0.25089888645922487,
+      "起草": 0.2972876230160824,
+      "核对": 0.0073058187266673855
+    }
+  },
+  "anomalies": {
+    "unexpected_recall": [
+      {
+        "case_id": "empty-01",
+        "repeat": 1,
+        "run_id": 73,
+        "status": 2
+      },
+      {
+        "case_id": "empty-01",
+        "repeat": 2,
+        "run_id": 74,
+        "status": 2
+      },
+      {
+        "case_id": "empty-01",
+        "repeat": 3,
+        "run_id": 75,
+        "status": 2
+      },
+      {
+        "case_id": "empty-02",
+        "repeat": 1,
+        "run_id": 76,
+        "status": 2
+      },
+      {
+        "case_id": "empty-02",
+        "repeat": 2,
+        "run_id": 77,
+        "status": 2
+      },
+      {
+        "case_id": "empty-02",
+        "repeat": 3,
+        "run_id": 78,
+        "status": 2
+      },
+      {
+        "case_id": "empty-03",
+        "repeat": 1,
+        "run_id": 79,
+        "status": 2
+      },
+      {
+        "case_id": "empty-03",
+        "repeat": 2,
+        "run_id": 80,
+        "status": 2
+      },
+      {
+        "case_id": "empty-03",
+        "repeat": 3,
+        "run_id": 81,
+        "status": 2
+      },
+      {
+        "case_id": "empty-04",
+        "repeat": 1,
+        "run_id": 82,
+        "status": 2
+      },
+      {
+        "case_id": "empty-04",
+        "repeat": 2,
+        "run_id": 83,
+        "status": 2
+      },
+      {
+        "case_id": "empty-04",
+        "repeat": 3,
+        "run_id": 84,
+        "status": 2
+      }
+    ],
+    "missing_annotation": [],
+    "failed_or_interrupted": []
+  }
+}
