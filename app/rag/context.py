@@ -176,24 +176,28 @@ async def _document_references(
     return result, reason
 
 
-# 做什么：在独立短会话里查当前用户的成果切片
-# 入参：会话工厂、用户编号和原问题
-# 返回：可引用成果；取会话或检索失败时返回空列表
-def _fetch_artifact_hits(sessions: sessionmaker[Session], owner_id: int, question: str) -> list[dict]:
+# 做什么：在独立短会话里召回当前计划的成果切片
+# 入参：会话工厂、用户编号、可选计划编号和原问题
+# 返回：可引用成果；未选计划、取会话或召回失败时为空
+def _fetch_artifact_hits(
+    sessions: sessionmaker[Session], owner_id: int, plan_project_id: int | None, question: str,
+) -> list[dict]:
+    if plan_project_id is None:
+        return []
     try:
         with sessions() as db_session:
-            return artifact_retrieval.search_artifacts(db_session, owner_id, question, RAG_TOP_K)
+            return artifact_retrieval.search_artifacts(db_session, owner_id, plan_project_id, question, RAG_TOP_K)
     except Exception as error:
         logger.warning("成果检索会话失败 | owner_id=%s | error_type=%s", owner_id, type(error).__name__)
         return []
 
 
 # 做什么：合并文档和成果命中，按同一预算输出完整引用
-# 入参：会话工厂、当前用户、可空库编号序列、原问题、预留预算、成果开关和可选预置证据
+# 入参：会话工厂、当前用户、可空库编号序列、原问题、可选计划编号、预留预算、成果开关和可选预置证据
 # 返回：引用块及两路命中统计，降级原因由文档查询决定
 async def collect_references(
     sessions: sessionmaker[Session], owner_id: int, knowledge_base_ids: Sequence[int] | None, question: str, *,
-    reserved_tokens: int = 0, include_artifacts: bool = True,
+    plan_project_id: int | None = None, reserved_tokens: int = 0, include_artifacts: bool = True,
     preset_hits: Sequence[Mapping[str, Any]] | None = None,
 ) -> ReferenceBundle:
     started_at = monotonic()
@@ -206,7 +210,7 @@ async def collect_references(
     settings = get_settings()
     artifacts = []
     if include_artifacts:
-        artifacts = await asyncio.to_thread(_fetch_artifact_hits, sessions, owner_id, question)
+        artifacts = await asyncio.to_thread(_fetch_artifact_hits, sessions, owner_id, plan_project_id, question)
     elapsed_ms = (monotonic() - started_at) * MILLISECONDS_PER_SECOND
     hits = [*result.hits, *artifacts]
     if not hits:

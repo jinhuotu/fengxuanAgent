@@ -13,7 +13,7 @@ from app.services import plan_artifacts
 from app.services.plan_artifact_index import index_artifact
 from tests.chat_support import file_chat_sessions
 from tests.test_plan_artifact_search import (
-    ARTIFACT_CONTENT, ARTIFACT_TITLE, OWNER_ID, QUESTION, fake_vectors, read_chunks, return_artifact_hit, save_artifact,
+    ARTIFACT_CONTENT, ARTIFACT_TITLE, OWNER_ID, PLAN_ID, QUESTION, fake_vectors, read_chunks, return_artifact_hit, save_artifact,
 )
 
 
@@ -72,7 +72,7 @@ def test_delete_soft_deletes_chunks_and_clears_vectors(file_chat_sessions, fake_
     return_artifact_hit(fake_vectors, chunk.id)
     with file_chat_sessions() as db_session:
         plan_artifacts.delete_artifact(db_session, OWNER_ID, artifact.id)
-        assert artifact_retrieval.search_artifacts(db_session, OWNER_ID, QUESTION, 5) == []
+        assert artifact_retrieval.search_artifacts(db_session, OWNER_ID, PLAN_ID, QUESTION, 5) == []
     assert read_chunks(file_chat_sessions, artifact.id)[0].is_deleted == IS_DELETED
     deletion = fake_vectors.delete.call_args
     assert deletion.args == ("isolated_docs_artifacts",)

@@ -100,11 +100,16 @@ def _recent_documents(db_session: Session, owner_id: int) -> list[OverviewDocume
     return [OverviewDocument.model_validate(row) for row in db_session.execute(statement).mappings()]
 
 
-# 做什么：读取最近成果的标题和时间
-# 入参：数据库会话、用户编号和上限
-# 返回：不读取正文的简要成果列表
-def recent_artifacts(db_session: Session, owner_id: int, limit: int) -> list[OverviewArtifact]:
-    statement = artifact_list_query(owner_id).add_columns(
+# 做什么：读取本人最近成果的标题和时间，可以按计划收窄
+# 入参：数据库会话、用户编号、上限和可选计划编号
+# 返回：不读取正文的简要成果列表，空计划编号时保持本人范围
+def recent_artifacts(
+    db_session: Session, owner_id: int, limit: int, project_id: int | None = None,
+) -> list[OverviewArtifact]:
+    statement = artifact_list_query(owner_id)
+    if project_id is not None:
+        statement = statement.where(PlanArtifact.project_id == project_id)
+    statement = statement.add_columns(
         PlanArtifact.id, PlanArtifact.title, PlanProject.title.label("project_title"), PlanArtifact.created_at,
     ).limit(limit)
     return [OverviewArtifact.model_validate(row) for row in db_session.execute(statement).mappings()]

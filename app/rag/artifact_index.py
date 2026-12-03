@@ -99,18 +99,21 @@ def delete_artifact_chunk_vectors(chunk_ids: Sequence[int], client: QdrantClient
         qdrant.delete(name, points_selector=models.PointIdsList(points=list(chunk_ids)), wait=True)
 
 
-# 做什么：查找本人有相似向量的成果切片
-# 入参：用户编号、问题向量、候选上限和可选客户端
-# 返回：切片编号和原始相似度；集合不存在时为空
+# 做什么：按用户和计划成果编号收窄向量召回
+# 入参：用户编号、问题向量、候选上限、成果编号序列和可选客户端
+# 返回：切片编号和原始相似度；无成果编号或集合不存在时为空
 def search_artifact_vectors(
-    owner_id: int, query_vector: list[float], limit: int, client: QdrantClient | None = None,
+    owner_id: int, query_vector: list[float], limit: int, artifact_ids: Sequence[int], client: QdrantClient | None = None,
 ) -> list[VectorHit]:
+    if not artifact_ids:
+        return []
     qdrant = client or vector_index.get_client()
     name = artifact_collection()
     if not qdrant.collection_exists(name):
         return []
     owner_filter = models.Filter(must=[
         models.FieldCondition(key="owner_id", match=models.MatchValue(value=owner_id)),
+        models.FieldCondition(key="artifact_id", match=models.MatchAny(any=list(artifact_ids))),
     ])
     hits = qdrant.query_points(
         name, query=query_vector, limit=limit, with_payload=False, with_vectors=False, query_filter=owner_filter,

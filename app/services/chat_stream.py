@@ -186,6 +186,7 @@ async def load_answer_context(
 ) -> tuple[ReferenceBundle, ContextPlan]:
     bundle = await collect_references(
         sessions, turn.user_id, knowledge_base_ids, turn.content,
+        plan_project_id=turn.plan_project_id,
         reserved_tokens=estimate_text_tokens(work_context), include_artifacts=True, preset_hits=outcome.preset_hits,
     )
     if work_context:
@@ -199,7 +200,7 @@ async def load_answer_context(
 async def model_events(
     sessions: SessionFactory, turn: PreparedTurn, result: TurnResult, outcome: PipelineOutcome | None = None,
 ) -> AsyncIterator[str]:
-    work_context = await run_in_threadpool(load_work_context, sessions, turn.user_id, plan_today())
+    work_context = await run_in_threadpool(load_work_context, sessions, turn.user_id, plan_today(), turn.plan_project_id)
     knowledge_base_ids = await resolve_turn_knowledge_base_ids(sessions, turn)
     outcome = outcome if outcome is not None else PipelineOutcome()
     use_pipeline = turn.plan_project_id is not None and get_settings().agent_pipeline_enabled
