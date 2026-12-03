@@ -2,9 +2,11 @@
 
 新手注意：默认的 pytest 只连假依赖（内存数据库、假模型），所以有些代码平时从来没被真正执行过：
 本机的向量化模型和 Qdrant、MySQL 的全文检索 SQL、应用启动流程、外部大模型。
-冒烟测试把这条真实链路走一遍，分成两个文件：
+使用这套准备代码的验证包括：
 - tests/test_smoke_vector.py：向量化模型和 Qdrant；
+- tests/test_smoke_answer_floor.py：真实混合检索的余弦下限；
 - tests/test_smoke_app.py：经应用接口走 MySQL 链路，以及外部模型。
+- tests/mysql_chat_checks.py：独立验证迁移注释及 MySQL 并发占用。
 为了不碰正式数据和密钥，有三条硬规矩：
 1. 只用一次性的集合名（smoke_ 开头，用完即删），绝不写 fengxuan_chunks；
 2. 数据库只允许连 chat_verify 隔离库，口令是测试专用值，并且用完整迁移链建表；
@@ -58,7 +60,6 @@ def throwaway_collection(monkeypatch):
 # 做什么：确认隔离库要么是空库，要么是之前由迁移建到一半的库，否则给出重建命令
 # 入参：隔离库连接地址
 # 返回：无；库里有表却没有迁移记录时直接失败，避免报出"表已存在"这种看不懂的错
-# 新手注意：tests/mysql_chat_checks.py 用 create_all 建表，不留迁移记录，和这里不能共用同一个库。
 def assert_database_is_migratable(database_url):
     engine = create_engine(database_url)
     try:
@@ -68,7 +69,7 @@ def assert_database_is_migratable(database_url):
         engine.dispose()
     if tables and "alembic_version" not in tables:
         pytest.fail(
-            "隔离库里有表却没有迁移记录（可能是先跑过 tests/mysql_chat_checks.py）。先换成空库再运行：\n"
+            "隔离库里有表却没有迁移记录。先换成空库再运行：\n"
             "docker compose --profile verify up -d --force-recreate mysql-verify"
         )
 

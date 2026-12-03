@@ -163,7 +163,7 @@ uv run python scripts/create_admin.py --username admin
 前提：`fengxuan-qdrant` 在运行。冒烟测试不读取 `.env`：模型密钥只在你想验证模型时，由你在当前终端临时提供（不提供则模型那一条显示跳过）。
 
 ```powershell
-# 每次都换成全新的空库（两个验证都要求从空库开始；数据在内存盘上，重建即清空）
+# 每轮验证先准备一个全新的隔离库（数据在内存盘上，重建即清空）
 docker compose --profile verify up -d --force-recreate mysql-verify
 
 # 等 STATUS 出现 (healthy)，内存盘上通常十几秒
@@ -180,9 +180,8 @@ uv run --no-sync python -m pytest tests/test_smoke_answer_floor.py -m smoke --ch
 
 Remove-Item Env:\LLM_API_KEY      # 跑完清掉终端里的 Key（没设过会报一句找不到，可忽略）
 
-# 旧的独立 MySQL 实测（并发占用、迁移注释核对）。它和冒烟测试的建表方式不同，跑之前要再换成空库
-docker compose --profile verify up -d --force-recreate mysql-verify
-uv run --no-sync python -m pytest tests/mysql_chat_checks.py --chat-mysql-port 13317 -q
+# 独立 MySQL 实测，与冒烟共用完整迁移流程，可在同一隔离库核对并发占用和表列注释
+uv run --no-sync --no-env-file python -m pytest tests/mysql_chat_checks.py --chat-mysql-port 13317 -q
 
 # 用完停掉
 docker compose --profile verify stop mysql-verify
@@ -201,7 +200,7 @@ docker compose --profile verify stop mysql-verify
 | 混合检索余弦下限 | `test_smoke_answer_floor.py` | 上传八篇项目文档，验证 5 道库内题全部命中、12 道库外题最多命中 1 道，逐题记录原始余弦 |
 | 模型连通 | `test_smoke_app.py` | 用终端里临时提供的 Key 真实调用一次，确认流式协议能被解析 |
 
-两个用例文件共用的准备代码（隔离库迁移、一次性集合、三条硬规矩的说明）在 `tests/smoke_support.py`，那里不放用例。
+冒烟和独立 MySQL 检查的准备代码在 `tests/smoke_support.py`，包括隔离库迁移和一次性向量集合。只跑独立 MySQL 检查时，准备 `mysql-verify` 即可。
 
 三条规矩：向量只用 `smoke_` 开头的一次性集合，用完即删，不碰 `fengxuan_chunks`；数据库只连 `chat_verify`（口令 `chat-isolated-only`）；
 不读取 `.env`。不带 `--chat-mysql-port` 时，依赖 MySQL 的用例会跳过。

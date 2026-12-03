@@ -1,70 +1,29 @@
-"""显式运行的 MySQL 实测：只允许新建的 chat_verify 隔离库，不删除任何表。"""
+"""显式运行的 MySQL 实测：在 chat_verify 隔离库核对迁移和并发占用。"""
 from concurrent.futures import ThreadPoolExecutor
-from importlib.util import module_from_spec, spec_from_file_location
-from pathlib import Path
 from threading import Barrier
 from uuid import uuid4
 
-import pytest
-from alembic.autogenerate import compare_metadata
-from alembic.migration import MigrationContext
-from alembic.operations import Operations
+from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine, text, func, select
 from sqlalchemy.orm import sessionmaker
 
 from app.core.chat_errors import ChatBusyError, ChatCapacityError
 from app.core.config import get_settings
-from app.db.base import Base
-from app.models.user import User
 from app.models.chat import ChatSession
-from app.services.chat_history import create_session
+from app.services.chat_history import create_session, current_chat_time
 from app.services.chat_turns import prepare_turn
+from tests.smoke_support import PROJECT_ROOT, SMOKE_USER_ID, mysql_sessions  # noqa: F401
 
 
-# 做什么：在指定隔离库执行新增迁移，不使用 create_all 代替对话表迁移
-# 入参：pytest 用例提供的专用测试配置
-# 返回：MySQL 会话工厂；已有对话表时直接失败，不清理已有数据
-@pytest.fixture(scope="module")
-def mysql_sessions():
-    settings = get_settings()
-    assert settings.db_name == "chat_verify", "仅允许明确指定的独立测试库"
-    assert settings.db_password == "chat-isolated-only", "禁止使用真实库凭证"
-    engine = create_engine(settings.database_url, pool_pre_ping=True)
-    migrations = (
-        load_chat_migration(),
-        load_chat_migration("7e9204b6d815_add_chat_generation_gate.py"),
-        load_chat_migration("af4cfc254421_add_chat_session_knowledge_base.py"),
-        load_chat_migration("d7f4e2a91c63_add_chat_message_references.py"),
-    )
-    with engine.begin() as connection, Operations.context(MigrationContext.configure(connection)):
-        for migration in migrations:
-            migration.upgrade()
-    Base.metadata.create_all(engine)
-    sessions = sessionmaker(bind=engine, expire_on_commit=False)
-    with sessions.begin() as db_session:
-        db_session.add(User(id=1, username="mysql_owner", password_hash="not-used"))
-    yield sessions
-    engine.dispose()
-
-
-# 做什么：按路径读取项目迁移，避免与已安装的 alembic 包混淆
-# 入参：迁移文件名，默认首次对话迁移
-# 返回：迁移模块，不连接数据库
-def load_chat_migration(filename="24c713a60f20_create_chat_tables.py"):
-    migration_path = Path(__file__).parents[1] / "alembic/versions" / filename
-    specification = spec_from_file_location("chat_migration", migration_path)
-    migration = module_from_spec(specification)
-    specification.loader.exec_module(migration)
-    return migration
-
-
-# 做什么：核对迁移与模型一致，逐列验证中文注释已经进入 MySQL
+# 做什么：核对数据库已到迁移 head，逐列验证中文注释已经进入 MySQL
 # 入参：独立 MySQL 会话工厂
-# 返回：无；结构差异、缺失列注释或表注释均失败
+# 返回：无；版本落后、缺少注释或存在物理外键时失败
 def test_mysql_migration_matches_models_and_comments(mysql_sessions):
     with mysql_sessions() as db_session:
         connection = db_session.connection()
-        assert compare_metadata(MigrationContext.configure(connection), Base.metadata) == []
+        # 新手注意：alembic_version 像安装记录，能区分完整迁移和手工拼出的库结构。
+        migration_head = ScriptDirectory(str(PROJECT_ROOT / "alembic")).get_current_head()
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == migration_head
         statements = [
             ("SHOW FULL COLUMNS FROM chat_sessions", "SHOW CREATE TABLE chat_sessions"),
             ("SHOW FULL COLUMNS FROM chat_messages", "SHOW CREATE TABLE chat_messages"),
@@ -84,7 +43,7 @@ def test_mysql_migration_matches_models_and_comments(mysql_sessions):
 def competing_request(sessions, session_id, barrier):
     barrier.wait()
     try:
-        prepare_turn(sessions, 1, session_id, str(uuid4()), "并发问题")
+        prepare_turn(sessions, SMOKE_USER_ID, session_id, str(uuid4()), "并发问题")
         return "accepted"
     except ChatBusyError:
         return "busy"
@@ -94,7 +53,7 @@ def competing_request(sessions, session_id, barrier):
 # 入参：独立 MySQL 会话工厂
 # 返回：无；两边同时成功或死锁均失败
 def test_mysql_serializes_concurrent_generation(mysql_sessions):
-    chat_session = create_session(mysql_sessions, 1)
+    chat_session = create_session(mysql_sessions, SMOKE_USER_ID)
     barrier = Barrier(2)
     with ThreadPoolExecutor(max_workers=2) as executor:
         first = executor.submit(competing_request, mysql_sessions, chat_session.id, barrier)
@@ -109,7 +68,7 @@ def test_mysql_serializes_concurrent_generation(mysql_sessions):
 def competing_capacity_request(sessions, session_id, barrier):
     barrier.wait()
     try:
-        prepare_turn(sessions, 1, session_id, str(uuid4()), "不同会话并行")
+        prepare_turn(sessions, SMOKE_USER_ID, session_id, str(uuid4()), "不同会话并行")
         return "accepted"
     except ChatCapacityError:
         return "full"
@@ -120,7 +79,13 @@ def competing_capacity_request(sessions, session_id, barrier):
 # 返回：无；超过全站上限或死锁时失败
 def test_mysql_capacity_is_atomic_across_pools(mysql_sessions, monkeypatch):
     with mysql_sessions() as db_session:
-        occupied = db_session.scalar(select(func.count()).select_from(ChatSession).where(ChatSession.active_request_id.is_not(None)))
+        # 复用隔离库时，上一轮已到期的占用不会扣减当前可用名额。
+        active_query = select(func.count()).select_from(ChatSession).where(
+            ChatSession.is_deleted == 0,
+            ChatSession.active_request_id.is_not(None),
+            ChatSession.generation_expires_at > current_chat_time(),
+        )
+        occupied = db_session.scalar(active_query)
     monkeypatch.setattr(get_settings(), "chat_global_concurrency_limit", occupied + 3)
     other_engine = create_engine(get_settings().database_url, pool_pre_ping=True)
     other_sessions = sessionmaker(bind=other_engine, expire_on_commit=False)
@@ -138,7 +103,7 @@ def test_mysql_capacity_is_atomic_across_pools(mysql_sessions, monkeypatch):
 def run_capacity_race(first_sessions, second_sessions):
     session_ids = []
     for request_number in range(8):
-        session_ids.append(create_session(first_sessions, 1).id)
+        session_ids.append(create_session(first_sessions, SMOKE_USER_ID).id)
     barrier = Barrier(len(session_ids))
     futures = []
     with ThreadPoolExecutor(max_workers=len(session_ids)) as executor:

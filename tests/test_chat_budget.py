@@ -12,7 +12,7 @@ from app.schemas.chat import ContextCandidates, ContextMessage, TurnResult
 from app.core.config import get_settings
 from app.core.chat_errors import ModelBudgetConfigurationError, ModelContextBudgetError
 from app.llm import client as model_client
-from app.llm.tokens import effective_input_budget, ensure_request_budget, estimate_message_tokens, estimate_request_tokens, estimate_text_tokens
+from app.llm.tokens import effective_input_budget, estimate_message_tokens, estimate_request_tokens, estimate_text_tokens
 from app.models.chat import ChatMessage, ChatSession
 from app.services.chat_budget import plan_context
 from app.services import chat_context

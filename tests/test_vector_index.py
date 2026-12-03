@@ -4,7 +4,7 @@ from uuid import uuid4
 
 import pytest
 from qdrant_client import QdrantClient
-from sqlalchemy import URL, create_engine, select, update
+from sqlalchemy import URL, create_engine, update
 from sqlalchemy.orm import sessionmaker
 
 from app.core.config import get_settings
