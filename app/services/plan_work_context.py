@@ -103,7 +103,9 @@ def _read_work_context(
         lines.append(_task_context_line(db_session, owner_id, today, tasks, task_filter))
     if project is not None and project.status == PlanStatus.ACTIVE:
         total, done = load_task_counts(db_session, owner_id).get(project.id, (0, 0))
-        lines.append(f"- 进行中计划（1）：{single_line(project.title)} {project_percent(total, done)}%（{done}/{total}）")
+        # 新手注意：没有任务时 0% 是除零兜底的结果，写成"暂无任务"才不会让人误以为进度算错了
+        progress = f"{project_percent(total, done)}%（{done}/{total}）" if total else "暂无任务"
+        lines.append(f"- 进行中计划（1）：{single_line(project.title)} {progress}")
     lines.append("- 今日记录：已填写" if log_saved else "- 今日记录：未填写")
     if artifacts:
         artifact_titles = [single_line(artifact.title) for artifact in artifacts]

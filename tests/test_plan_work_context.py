@@ -101,6 +101,20 @@ def test_work_context_scopes_to_current_plan(plan_session: Session, monkeypatch:
     assert "日报只显示状态" not in background
 
 
+# 做什么：确认计划没有任务时进度文案是"暂无任务"，而不是 0%（0/0）
+# 入参：隔离会话
+# 返回：出现 0%（0/0）或没有计划行时失败
+def test_work_context_reports_no_tasks(plan_session: Session) -> None:
+    sessions = sessionmaker(bind=plan_session.bind)
+    today = plan_today()
+    empty_plan = PlanProject(owner_id=1, title="空计划", status=PlanStatus.ACTIVE)
+    plan_session.add(empty_plan)
+    plan_session.commit()
+    background = plan_work_context.load_work_context(sessions, 1, today, empty_plan.id)
+    assert "进行中计划（1）：空计划 暂无任务" in background
+    assert "0%（0/0）" not in background
+
+
 # 做什么：确认未选计划时只查询本人的任务和今日记录
 # 入参：含两个计划及独立待办的隔离会话
 # 返回：无；出现计划或成果、缺少待办或多查表时失败

@@ -13,7 +13,7 @@ from starlette.requests import ClientDisconnect
 from app.core.agent import DRAFT_ARCHIVED, DRAFT_FAILED, DRAFT_INTERRUPTED, DRAFT_SEQUENCE, DRAFT_UNARCHIVED
 from app.core.agent import AgentRole, AgentRunKind, AgentRunStatus, AgentStepStatus
 from app.core.chat import MessageStatus
-from app.core.plan import ARTIFACT_FALLBACK_TITLE, ArtifactSource
+from app.core.plan import ARTIFACT_FALLBACK_TITLE, ARTIFACT_QUESTION_TITLE_LENGTH, ArtifactSource
 from app.core.security import create_access_token
 from app.llm.client import ModelChunk
 from app.models.agent import AgentRun, AgentStep, AgentToolCall
@@ -264,3 +264,23 @@ def test_draft_title_strips_marks():
     assert agent_draft.draft_title("  \n ") == ARTIFACT_FALLBACK_TITLE
     assert agent_draft.draft_title("根据资料，可以这样写：\n正文", "起草验证计划") == "起草验证计划 · 汇报草稿"
     assert agent_draft.draft_title("根据资料，可以这样写：\n正文") == ARTIFACT_FALLBACK_TITLE
+
+
+# 做什么：确认成果标题优先取用户提问，同一个回答配不同提问得到不同标题
+# 入参：无，直接调用纯函数
+# 返回：标题仍取正文首行、或不同提问撞成同一标题时失败
+def test_draft_title_prefers_question():
+    content = "## 结论\n这个项目的代码按职责分为六个包。"
+    assert agent_draft.draft_title(content, "", "这个项目分成哪几层，每层负责什么？") == "这个项目分成哪几层，每层负责什么"
+    assert agent_draft.draft_title(content, "", "我最近有哪些成果？") == "我最近有哪些成果"
+    # 没有提问时仍取正文首行，老行为不许变
+    assert agent_draft.draft_title(content, "", "") == "结论"
+
+
+# 做什么：确认超长提问被截到上限并加省略号
+# 入参：无，直接调用纯函数
+# 返回：长度不是上限加一、或结尾没有省略号时失败
+def test_draft_title_truncates_long_question():
+    title = agent_draft.draft_title("## 结论", "", "请帮我详细讲一下" * 10)
+    assert len(title) == ARTIFACT_QUESTION_TITLE_LENGTH + 1
+    assert title.endswith("…")

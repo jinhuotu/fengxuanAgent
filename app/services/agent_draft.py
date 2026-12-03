@@ -12,7 +12,7 @@ from app.core.agent import (
 )
 from app.core.chat import MessageStatus
 from app.core.logging import get_logger
-from app.core.plan import ARTIFACT_CHAT_TITLE_LENGTH, ARTIFACT_FALLBACK_TITLE
+from app.core.plan import ARTIFACT_CHAT_TITLE_LENGTH, ARTIFACT_FALLBACK_TITLE, ARTIFACT_QUESTION_TITLE_LENGTH
 from app.schemas.chat import PreparedTurn, TurnResult
 from app.schemas.plan import ArtifactFromMessage
 from app.services.agent_pipeline import ActiveStep, PipelineEvent, PipelineOutcome, elapsed_since, run_done_event, step_event
@@ -27,10 +27,24 @@ DRAFT_LEADING_MARKS = re.compile(r"^[#>*\-+\s]+")
 DRAFT_REFERENCE_MARKS = re.compile(r"\[\d+\]")
 
 
-# 做什么：从回答首行取出可读标题，去掉标题符号和引用标注
-# 入参：已提交的回答正文和工单上的计划标题快照
-# 返回：不超过成果标题上限的单行标题；首行不像标题时用计划标题兜底
-def draft_title(content: str, project_title: str = "") -> str:
+# 做什么：把用户提问压成一行成果标题
+# 入参：本轮提问原文
+# 返回：去掉首尾空白与尾部标点的单行文本；超过上限截断加省略号；提问全为空或全是标点时返回空串
+def question_title(question: str) -> str:
+    single = " ".join(question.split()).strip()
+    trimmed = single.rstrip("？?。.！!：:；;，,、")
+    if len(trimmed) <= ARTIFACT_QUESTION_TITLE_LENGTH:
+        return trimmed
+    return f"{trimmed[:ARTIFACT_QUESTION_TITLE_LENGTH]}…"
+
+
+# 做什么：从用户提问或回答正文猜一个成果标题
+# 入参：回答正文、计划标题（可为空）、本轮提问（可为空）
+# 返回：提问优先；没有提问时取正文首行；都取不到时用计划标题兜底
+def draft_title(content: str, project_title: str = "", question: str = "") -> str:
+    from_question = question_title(question)
+    if from_question:
+        return from_question
     for line in content.splitlines():
         # 新手注意：自动存档不能把 Markdown 井号和 [1] 编号带进列表标题。
         cleaned = DRAFT_REFERENCE_MARKS.sub("", DRAFT_LEADING_MARKS.sub("", line)).strip()
@@ -120,7 +134,7 @@ def archive_draft(
     try:
         payload = ArtifactFromMessage(
             session_id=turn.session_id, message_id=turn.assistant_id, project_id=turn.plan_project_id,
-            title=draft_title(content, project_title),
+            title=draft_title(content, project_title, turn.content),
         )
         with sessions() as db_session:
             artifact_id = create_artifact_from_message(db_session, turn.user_id, payload).id
