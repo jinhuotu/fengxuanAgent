@@ -3,13 +3,17 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from app.core.errors import BusinessError, PlanDateRangeError
+from app.core.logging import get_logger
 from app.core.plan import PROJECT_BASE_LIMIT, PROJECT_BASE_LIMIT_MESSAGE, TaskStatus
 from app.models.knowledge import KnowledgeBase
-from app.models.plan import IS_DELETED, PlanProject, PlanProjectBase, PlanStudyItem, PlanTask
+from app.models.plan import IS_DELETED, PlanArtifact, PlanProject, PlanProjectBase, PlanStudyItem, PlanTask
 from app.schemas.plan import ProjectCreate, ProjectItem, ProjectListResponse, ProjectUpdate
+from app.services.plan_artifact_index import drop_artifact_index
 from app.services.plan_common import owned_filter, owned_goal, owned_project
 from app.services.plan_progress import project_percent
 from app.services.knowledge_document_store import require_owned_base
+
+logger = get_logger(__name__)
 
 
 # 做什么：校验计划日期区间，并确认所属目标归属本人
@@ -127,10 +131,11 @@ def update_project(
     return build_project_item(project, *counts.get(project_id, (0, 0)), base_ids=base_ids)
 
 
-# 做什么：软删除计划，并一并软删除它的任务与学习单元
+# 做什么：软删除计划，并一并软删除它的任务、学习单元与成果
 # 入参：独立写入会话、当前用户编号、计划编号
-# 返回：无；计划不可见抛 404/6003
+# 返回：无；计划不可见抛 404/6003，成果索引清理失败只记告警
 def delete_project(db_session: Session, owner_id: int, project_id: int) -> None:
+    artifact_ids: list[int] = []
     with db_session.begin():
         project = owned_project(db_session, owner_id, project_id)
         project.is_deleted = IS_DELETED
@@ -146,6 +151,19 @@ def delete_project(db_session: Session, owner_id: int, project_id: int) -> None:
         ).all()
         for row in study_rows:
             row.is_deleted = IS_DELETED
+        artifact_rows = db_session.scalars(
+            select(PlanArtifact).where(PlanArtifact.project_id == project_id, owned_filter(PlanArtifact, owner_id))
+        ).all()
+        for row in artifact_rows:
+            row.is_deleted = IS_DELETED
+            artifact_ids.append(row.id)
+    for artifact_id in artifact_ids:
+        try:
+            drop_artifact_index(db_session, artifact_id)
+        except Exception as error:
+            logger.warning(
+                "成果索引清理失败 | artifact_id=%s | error_type=%s", artifact_id, type(error).__name__,
+            )
 
 
 # 做什么：取出某类型的计划编号集合，供学习与日报校验使用

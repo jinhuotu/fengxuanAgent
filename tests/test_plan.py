@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import URL, create_engine
+from sqlalchemy import URL, create_engine, func, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy import event
 
@@ -21,7 +21,7 @@ from app.main import app
 from app.llm.tokens import estimate_request_tokens
 from app.models.chat import ChatMessage, ChatSession
 from app.models.knowledge import KnowledgeBase, KnowledgeDocument
-from app.models.plan import PlanProject, PlanTask
+from app.models.plan import PlanArtifactChunk, PlanProject, PlanTask
 from app.models.user import User
 from app.rag.context import ReferenceBundle, compose_question
 from app.schemas.chat import ContextCandidates
@@ -270,6 +270,38 @@ def test_artifact_crud(plan_client: TestClient) -> None:
     assert plan_client.get("/plan/artifacts", headers=OWNER_HEADERS).json()["data"]["items"] == []
     deleted = plan_client.get(url, headers=OWNER_HEADERS)
     assert (deleted.status_code, deleted.json()["code"]) == (404, 6007)
+
+
+# 做什么：验证软删计划会隐藏所属成果并退役切片，保留独立成果
+# 入参：隔离客户端与查询切片的数据库会话
+# 返回：无；成果可见性或切片状态不符时断言失败
+def test_delete_project_removes_artifacts(plan_client: TestClient, plan_session: Session) -> None:
+    project_id = create_project(plan_client, 1, "级联删除计划")
+    content = "第一段内容" + "甲" * 200
+    artifact_ids = []
+    for title in ("计划成果一", "计划成果二"):
+        created = plan_client.post(
+            "/plan/artifacts", headers=OWNER_HEADERS,
+            json={"title": title, "content": content, "project_id": project_id},
+        )
+        artifact_ids.append(created.json()["data"]["id"])
+    standalone = plan_client.post(
+        "/plan/artifacts", headers=OWNER_HEADERS, json={"title": "独立成果", "content": content},
+    )
+    standalone_id = standalone.json()["data"]["id"]
+    project_listing = plan_client.get(f"/plan/artifacts?project_id={project_id}", headers=OWNER_HEADERS)
+    assert project_listing.json()["data"]["total"] == 2
+    assert plan_client.delete(f"/plan/projects/{project_id}", headers=OWNER_HEADERS).status_code == 200
+    listing = plan_client.get("/plan/artifacts", headers=OWNER_HEADERS).json()["data"]
+    assert listing["total"] == 1
+    assert listing["items"][0]["id"] == standalone_id
+    deleted = plan_client.get(f"/plan/artifacts/{artifact_ids[0]}", headers=OWNER_HEADERS)
+    assert (deleted.status_code, deleted.json()["code"]) == (404, 6007)
+    plan_session.expire_all()
+    active_chunk_count = plan_session.scalar(select(func.count()).select_from(PlanArtifactChunk).where(
+        PlanArtifactChunk.artifact_id.in_(artifact_ids), PlanArtifactChunk.is_deleted == 0,
+    ))
+    assert active_chunk_count == 0
 
 
 # 做什么：验证标题正文去空白后的非空限制及正文长度上限
