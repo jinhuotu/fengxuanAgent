@@ -11,7 +11,11 @@ from evals.common import REPORT_DIR, RUN_DIR, USAGE_DIR, EvalError, batch_id, re
 from evals.eval_chart import format_percent, render_svg
 from evals.eval_metrics import STATUS_LABELS, deduplicate, summarize
 
-FOOTNOTE = "核对只回答编号是否指向本轮资料，不判断资料是否支持该句；语义正确性另由 10 条人工抽检校验。"
+FOOTNOTE = (
+    "M 为所有核对有资料（total>0）的执行，不限期望类型；核对只回答编号是否指向本轮资料，"
+    "不判断资料是否支持该句；语义正确性另由 10 条人工抽检校验。"
+)
+CITATION_EXPECT_ORDER = ("citations", "empty_evidence", "open")
 RATE_LABELS = {
     "A": {"success_rate": "成功率", "degraded_rate": "降级率", "failed_rate": "失败率", "interrupted_rate": "中断率",
           "four_step_rate": "四步齐全率", "verify_execution_rate": "核对执行率"},
@@ -89,12 +93,34 @@ def overview_lines(summary):
     return [
         f"- **A 可靠性** · {rates['A']} · P50 {format_number(reliability['p50_ms'], ' ms')} · "
         f"P90 {format_number(reliability['p90_ms'], ' ms')}",
-        f"- **B 引用质量** · M={citation['eligible_count']} · {rates['B']}",
+        f"- **B 引用质量** · M={citation['eligible_count']} · "
+        f"越界执行 {citation['out_of_range_runs']}/{citation['eligible_count']} · {rates['B']}",
         f"- **C 一致性** · 终态一致率 {format_percent(consistency['status_agreement'])} · "
         f"引用结论一致率 {format_percent(consistency['citation_agreement'])} · 标注数极差前三 {ranges}",
         f"- **D 效率** · 工单取材平均令牌数 {format_number(efficiency['mean_tokens'])}"
         f"（{efficiency['token_sample_count']} 次有用量） · {shares}",
     ]
+
+
+# 做什么：按约定顺序展示各期望类型在引用分母中的贡献
+# 入参：按期望类型汇总的引用计数和比例
+# 返回：引用分母分解小节，缺少的期望类型跳过
+def citation_breakdown_lines(grouped):
+    lines = [
+        "", "## 引用分母分解", "",
+        "| 期望 | 执行数 | 标注/有据 | 资料 | 越界执行 | 精确率 | 利用率 |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for expect in CITATION_EXPECT_ORDER:
+        if expect not in grouped:
+            continue
+        metrics = grouped[expect]
+        marks = f"{format_number(metrics['cited'])}/{format_number(metrics['supported'])}"
+        fields = (expect, format_number(metrics["eligible_count"]), marks, format_number(metrics["total"]),
+                  format_number(metrics["out_of_range_runs"]), format_percent(metrics["precision"]),
+                  format_percent(metrics["utilization"]))
+        lines.append("| " + " | ".join(fields) + " |")
+    return lines
 
 
 # 做什么：列出异常种类和每条异常的回放工单
@@ -119,6 +145,7 @@ def render_markdown(batch, generated_at, rows, summary):
     models = "、".join(markdown_cell(model) for model in summary["models"]) or "—"
     lines = [f"# 批次 {batch}", "", f"- {execution_label(summary)} · {generated_at} · 模型 {models}", "", "## 总览", ""]
     lines.extend(overview_lines(summary))
+    lines.extend(citation_breakdown_lines(summary["B"]["by_expect"]))
     lines.extend(("", "## 逐题", "",
                   "| 题号 | 期望 | 终态 | 步数 | 证据 | 标注/有据/越界 | 未引用 | 判定 | run_id |",
                   "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"))

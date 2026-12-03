@@ -33,6 +33,7 @@ FIRST_ATTEMPT = 1
 DRAFT_SUCCEEDED = "起草完成：{characters} 字"
 DRAFT_ARCHIVED = "起草完成：{characters} 字，已存档为成果"
 DRAFT_UNARCHIVED = "起草完成：{characters} 字，未存档"
+DRAFT_UNARCHIVED_NO_EVIDENCE = "起草完成：{characters} 字，未存档（本轮未命中资料）"
 DRAFT_FAILED = "起草未完成"
 DRAFT_INTERRUPTED = "起草中断"
 STEP_INTERRUPTED = "编排中断"
@@ -42,6 +43,7 @@ VERIFY_UNCITED = "核对完成：{} 条引用有据，{} 条资料未引用"
 VERIFY_MIXED = "核对完成：{} 处引用无对应资料，{} 条资料未引用"
 VERIFY_NO_MARKS = "核对完成：回答未标注引用，{} 条资料未引用"
 VERIFY_SKIPPED = "核对跳过：本轮没有可核对资料"
+VERIFY_SKIPPED_NO_EVIDENCE = "核对跳过：本轮未命中资料"
 
 
 class AgentRunKind(IntEnum):

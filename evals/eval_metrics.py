@@ -88,38 +88,58 @@ def reliability(rows):
     return metrics
 
 
-# 做什么：筛出引用质量分母 M 中的核对结果
+# 做什么：分母 M 纳入所有核对有资料的执行，期望只用于异常分类和分组展示
 # 入参：一次评测明细
-# 返回：有资料且期望为引用的有效结果，否则为空
+# 返回：有资料的核对结果，否则为空
 def eligible_verify(row):
     verify = row["verify"]
-    if row["expect"] == "citations" and verify is not None and (verify["total"] or 0) > 0:
+    if verify and (verify["total"] or 0) > 0:
         return verify
     return None
 
 
+# 做什么：用同一口径汇总全部执行或单个期望分组
+# 入参：已计入引用分母的核对结果
+# 返回：执行数、标注与资料计数、越界执行数和两项比例
+def citation_totals(verifies):
+    cited = sum(verify["cited"] for verify in verifies)
+    supported = sum(verify["supported"] for verify in verifies)
+    total = sum(verify["total"] for verify in verifies)
+    return {
+        "eligible_count": len(verifies), "cited": cited, "supported": supported, "total": total,
+        "out_of_range_runs": sum(bool(verify["missing"]) for verify in verifies),
+        "precision": ratio(supported, cited), "utilization": ratio(supported, total),
+    }
+
+
 # 做什么：计算 B 组引用质量和无证据跳过率
 # 入参：去重明细
-# 返回：引用样本数与七项指标，分母为零时相应指标为空
+# 返回：引用指标与期望分解，分母为零时相应比例为空
 def citation_quality(rows):
-    eligible = [verify for row in rows if (verify := eligible_verify(row)) is not None]
-    cited = sum(verify["cited"] for verify in eligible)
-    supported = sum(verify["supported"] for verify in eligible)
-    total_evidence = sum(verify["total"] for verify in eligible)
+    eligible = []
+    grouped = defaultdict(list)
+    for row in rows:
+        verify = eligible_verify(row)
+        if verify is not None:
+            eligible.append(verify)
+            grouped[row["expect"]].append(verify)
+    totals = citation_totals(eligible)
     missing = sum(len(verify["missing"]) for verify in eligible)
     passes = sum(not verify["missing"] and not verify["uncited"] for verify in eligible)
     skips = sum(row["verify"] is not None and row["verify"]["total"] == 0 for row in rows)
     return {
-        "eligible_count": len(eligible),
+        "eligible_count": totals["eligible_count"],
         "annotation_rate": ratio(sum(verify["cited"] > 0 for verify in eligible), len(eligible)),
-        "precision": ratio(supported, cited), "out_of_range_rate": ratio(missing, cited),
-        "utilization": ratio(supported, total_evidence),
+        "precision": totals["precision"], "out_of_range_rate": ratio(missing, totals["cited"]),
+        "utilization": totals["utilization"],
         # 无越界：只看有没有编造编号，这是引用可信度的底线指标。
-        "no_violation_rate": ratio(sum(not verify["missing"] for verify in eligible), len(eligible)),
+        "no_violation_rate": ratio(len(eligible) - totals["out_of_range_runs"], len(eligible)),
         # 资料全用上：只有把每条证据都引用才会记通过，多资料场景几乎不可达，仅作参考。
         "full_pass_rate": ratio(passes, len(eligible)),
         "zero_annotation_rate": ratio(sum(verify["cited"] == 0 for verify in eligible), len(eligible)),
         "skip_rate": ratio(skips, len(rows)),
+        "out_of_range_runs": totals["out_of_range_runs"],
+        "by_expect": {expect: citation_totals(verifies) for expect, verifies in grouped.items()},
     }
 
 

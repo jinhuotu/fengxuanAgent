@@ -1,6 +1,6 @@
 {
   "batch_id": "20261202-r3",
-  "generated_at": "2026-12-02T18:18:46",
+  "generated_at": "2026-12-03T10:33:59",
   "execution_count": 75,
   "case_count": 25,
   "attempt_counts": {
@@ -48,15 +48,45 @@
     "p90_ms": 8787.800000000001
   },
   "B": {
-    "eligible_count": 54,
+    "eligible_count": 75,
     "annotation_rate": 1.0,
     "precision": 1.0,
     "out_of_range_rate": 0.0,
-    "utilization": 0.596958174904943,
+    "utilization": 0.6138107416879796,
     "no_violation_rate": 1.0,
-    "full_pass_rate": 0.16666666666666666,
+    "full_pass_rate": 0.17333333333333334,
     "zero_annotation_rate": 0.0,
-    "skip_rate": 0.0
+    "skip_rate": 0.0,
+    "out_of_range_runs": 0,
+    "by_expect": {
+      "citations": {
+        "eligible_count": 54,
+        "cited": 157,
+        "supported": 157,
+        "total": 263,
+        "out_of_range_runs": 0,
+        "precision": 1.0,
+        "utilization": 0.596958174904943
+      },
+      "open": {
+        "eligible_count": 9,
+        "cited": 41,
+        "supported": 41,
+        "total": 61,
+        "out_of_range_runs": 0,
+        "precision": 1.0,
+        "utilization": 0.6721311475409836
+      },
+      "empty_evidence": {
+        "eligible_count": 12,
+        "cited": 42,
+        "supported": 42,
+        "total": 67,
+        "out_of_range_runs": 0,
+        "precision": 1.0,
+        "utilization": 0.6268656716417911
+      }
+    }
   },
   "C": {
     "status_agreement": 0.9466666666666667,

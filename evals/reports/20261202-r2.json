@@ -1,6 +1,6 @@
 {
   "batch_id": "20261202-r2",
-  "generated_at": "2026-12-02T12:41:03",
+  "generated_at": "2026-12-03T10:33:57",
   "execution_count": 75,
   "case_count": 25,
   "attempt_counts": {
@@ -48,15 +48,45 @@
     "p90_ms": 7106.200000000001
   },
   "B": {
-    "eligible_count": 54,
+    "eligible_count": 75,
     "annotation_rate": 1.0,
-    "precision": 0.9741379310344828,
-    "out_of_range_rate": 0.02586206896551724,
-    "utilization": 0.4185185185185185,
-    "no_violation_rate": 0.9444444444444444,
-    "full_pass_rate": 0.1111111111111111,
+    "precision": 0.9842931937172775,
+    "out_of_range_rate": 0.015706806282722512,
+    "utilization": 0.47,
+    "no_violation_rate": 0.96,
+    "full_pass_rate": 0.10666666666666667,
     "zero_annotation_rate": 0.0,
-    "skip_rate": 0.0
+    "skip_rate": 0.0,
+    "out_of_range_runs": 3,
+    "by_expect": {
+      "citations": {
+        "eligible_count": 54,
+        "cited": 116,
+        "supported": 113,
+        "total": 270,
+        "out_of_range_runs": 3,
+        "precision": 0.9741379310344828,
+        "utilization": 0.4185185185185185
+      },
+      "open": {
+        "eligible_count": 9,
+        "cited": 36,
+        "supported": 36,
+        "total": 60,
+        "out_of_range_runs": 0,
+        "precision": 1.0,
+        "utilization": 0.6
+      },
+      "empty_evidence": {
+        "eligible_count": 12,
+        "cited": 39,
+        "supported": 39,
+        "total": 70,
+        "out_of_range_runs": 0,
+        "precision": 1.0,
+        "utilization": 0.5571428571428572
+      }
+    }
   },
   "C": {
     "status_agreement": 0.9866666666666667,

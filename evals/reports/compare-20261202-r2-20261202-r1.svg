@@ -33,20 +33,20 @@
 <rect x="402.0" y="98.0" width="38" height="252.0" fill="#9aa1ad"/>
 <text x="421" y="91.0" text-anchor="middle">100.0%</text>
 <text x="396" y="376" text-anchor="middle">标注率</text>
-<rect x="484.0" y="104.51724137931035" width="38" height="245.48275862068965" fill="#2457cb"/>
-<text x="503" y="97.51724137931035" text-anchor="middle">97.4%</text>
-<rect x="534.0" y="98.0" width="38" height="252.0" fill="#9aa1ad"/>
-<text x="553" y="91.0" text-anchor="middle">100.0%</text>
+<rect x="484.0" y="101.95811518324606" width="38" height="248.04188481675394" fill="#2457cb"/>
+<text x="503" y="94.95811518324606" text-anchor="middle">98.4%</text>
+<rect x="534.0" y="99.50898203592814" width="38" height="250.49101796407186" fill="#9aa1ad"/>
+<text x="553" y="92.50898203592814" text-anchor="middle">99.4%</text>
 <text x="528" y="376" text-anchor="middle">精确率</text>
-<rect x="616.0" y="244.53333333333333" width="38" height="105.46666666666667" fill="#2457cb"/>
-<text x="635" y="237.53333333333333" text-anchor="middle">41.9%</text>
-<rect x="666.0" y="252.224" width="38" height="97.776" fill="#9aa1ad"/>
-<text x="685" y="245.224" text-anchor="middle">38.8%</text>
+<rect x="616.0" y="231.56" width="38" height="118.44" fill="#2457cb"/>
+<text x="635" y="224.56" text-anchor="middle">47.0%</text>
+<rect x="666.0" y="239.33333333333334" width="38" height="110.66666666666666" fill="#9aa1ad"/>
+<text x="685" y="232.33333333333334" text-anchor="middle">43.9%</text>
 <text x="660" y="376" text-anchor="middle">资料利用率</text>
-<rect x="748.0" y="112.0" width="38" height="238.0" fill="#2457cb"/>
-<text x="767" y="105.0" text-anchor="middle">94.4%</text>
-<rect x="798.0" y="98.0" width="38" height="252.0" fill="#9aa1ad"/>
-<text x="817" y="91.0" text-anchor="middle">100.0%</text>
+<rect x="748.0" y="108.08000000000001" width="38" height="241.92" fill="#2457cb"/>
+<text x="767" y="101.08000000000001" text-anchor="middle">96.0%</text>
+<rect x="798.0" y="101.35999999999999" width="38" height="248.64000000000001" fill="#9aa1ad"/>
+<text x="817" y="94.35999999999999" text-anchor="middle">98.7%</text>
 <text x="792" y="376" text-anchor="middle">无越界率</text>
 </g>
 </svg>

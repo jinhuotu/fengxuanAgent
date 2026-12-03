@@ -7,7 +7,7 @@ from time import monotonic
 
 from app.core.agent import (
     BRIEF_DETAIL_LENGTH, CITATION_OUT_OF_RANGE, VERIFY_MISSING, VERIFY_MIXED, VERIFY_NO_MARKS, VERIFY_OK,
-    VERIFY_SEQUENCE, VERIFY_SKIPPED, VERIFY_UNCITED, AgentRole, AgentStepStatus,
+    VERIFY_SEQUENCE, VERIFY_SKIPPED, VERIFY_SKIPPED_NO_EVIDENCE, VERIFY_UNCITED, AgentRole, AgentStepStatus,
 )
 from app.schemas.chat import PreparedTurn
 from app.services.agent_pipeline import ActiveStep, PipelineEvent, PipelineOutcome, elapsed_since, step_event
@@ -92,7 +92,7 @@ def citation_degrade_reason(report: dict) -> str | None:
     return CITATION_OUT_OF_RANGE if report["missing"] else None
 
 
-# 做什么：登记核对、保存报告，并返回实际写入工序对应的事件
+# 做什么：登记核对，零命中且只有成果引用时跳过，返回已写入的工序事件
 # 入参：会话工厂、对话轮次、工单交接、回答正文与实际编号资料
 # 返回：已产生的事件；异常仅记安全告警，不阻断工单收尾
 def run_verification(
@@ -105,12 +105,16 @@ def run_verification(
         step_id = start_step(sessions, outcome.run_id, turn.user_id, VERIFY_SEQUENCE, AgentRole.VERIFY)
         step = ActiveStep(step_id, VERIFY_SEQUENCE, AgentRole.VERIFY, started_at)
         events.append(("agent_step", step_event(outcome.run_id, step, AgentStepStatus.RUNNING)))
-        report = collect_verdicts(content, references)
-        status, summary = summarize_verdicts(report)
+        if outcome.evidence_count == 0 and references:
+            report = None
+            status, summary = AgentStepStatus.SKIPPED, VERIFY_SKIPPED_NO_EVIDENCE
+        else:
+            report = collect_verdicts(content, references)
+            status, summary = summarize_verdicts(report)
         # 取材原因优先保留；越界只补空位，工单收尾时按降级处理。
-        if outcome.reason is None:
+        if report is not None and outcome.reason is None:
             outcome.reason = citation_degrade_reason(report)
-        detail = serialize_verdicts(report)
+        detail = serialize_verdicts(report) if report is not None else None
         elapsed_ms = elapsed_since(started_at)
         if finish_step(sessions, step_id, status, summary, detail, elapsed_ms, artifact_id=None):
             payload = step_event(outcome.run_id, step, status)

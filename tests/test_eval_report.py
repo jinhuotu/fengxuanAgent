@@ -60,9 +60,16 @@ def test_summarize_reliability_and_citation_rates():
         "four_step_rate": 6 / 8, "verify_execution_rate": 7 / 8, "p50_ms": 350, "p90_ms": 550,
     }
     assert summary["B"] == {
-        "eligible_count": 5, "annotation_rate": 4 / 5, "precision": 7 / 9,
-        "out_of_range_rate": 2 / 9, "utilization": 7 / 13, "no_violation_rate": 3 / 5,
-        "full_pass_rate": 1 / 5, "zero_annotation_rate": 1 / 5, "skip_rate": 1 / 8,
+        "eligible_count": 6, "annotation_rate": 5 / 6, "precision": 9 / 11,
+        "out_of_range_rate": 2 / 11, "utilization": 9 / 18, "no_violation_rate": 4 / 6,
+        "full_pass_rate": 1 / 6, "zero_annotation_rate": 1 / 6, "skip_rate": 1 / 8,
+        "out_of_range_runs": 2,
+        "by_expect": {
+            "citations": {"eligible_count": 5, "cited": 9, "supported": 7, "total": 13,
+                          "out_of_range_runs": 2, "precision": 7 / 9, "utilization": 7 / 13},
+            "open": {"eligible_count": 1, "cited": 2, "supported": 2, "total": 5,
+                     "out_of_range_runs": 0, "precision": 1, "utilization": 2 / 5},
+        },
     }
     expected = summary["anomalies"]
     assert [item["run_id"] for item in expected["unexpected_recall"]] == [5]
@@ -71,6 +78,29 @@ def test_summarize_reliability_and_citation_rates():
     markdown = render_markdown("batch", "2026-12-02T16:10:00", sample_rows(), summary)
     for label in ("通过", "部分通过", "跳过", "未执行"):
         assert f"| {label} |" in markdown
+    assert_citation_breakdown_markdown(markdown)
+
+
+# 做什么：核对总览的越界执行数和引用分母表
+# 入参：八条手工样本生成的 Markdown
+# 返回：无；小节位置、计数或比例不符时断言失败
+def assert_citation_breakdown_markdown(markdown):
+    assert "**B 引用质量** · M=6 · 越界执行 2/6" in markdown
+    assert markdown.index("## 总览") < markdown.index("## 引用分母分解") < markdown.index("## 逐题")
+    assert "| citations | 5 | 9/7 | 13 | 2 | 77.8% | 53.8% |" in markdown
+    assert "| open | 1 | 2/2 | 5 | 0 | 100.0% | 40.0% |" in markdown
+
+
+# 做什么：确认期望无资料的执行有核对资料时计入分母
+# 入参：无
+# 返回：无；未纳入分母或分组比例不符时断言失败
+def test_empty_evidence_with_material_counts():
+    row = execution(1, 3, 100, "empty_evidence", verification(2, 1, 1), 2)
+    citation = summarize([row])["B"]
+    assert citation["eligible_count"] == 1
+    assert citation["precision"] == 1
+    assert citation["by_expect"]["empty_evidence"]["eligible_count"] == 1
+    assert citation["by_expect"]["empty_evidence"]["utilization"] == 1 / 2
 
 
 # 做什么：证明逐条判定的截断情况不会影响任何指标分母

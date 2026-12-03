@@ -11,16 +11,18 @@ from sqlalchemy.exc import SQLAlchemyError
 from starlette.requests import ClientDisconnect
 
 from app.core.agent import (
-    CITATION_OUT_OF_RANGE, DRAFT_FAILED, DRAFT_UNARCHIVED, EMPTY_EVIDENCE, AgentRole, AgentRunStatus, AgentStepStatus,
+    CITATION_OUT_OF_RANGE, DRAFT_FAILED, DRAFT_UNARCHIVED, DRAFT_UNARCHIVED_NO_EVIDENCE, EMPTY_EVIDENCE,
+    VERIFY_SKIPPED_NO_EVIDENCE, AgentRole, AgentRunStatus, AgentStepStatus,
 )
+from app.core.chat import ReferenceSource
 from app.core.config import get_settings
 from app.core.security import create_access_token
 from app.llm import brief
 from app.llm.client import ModelChunk
 from app.models.agent import AgentRun
 from app.models.plan import PlanArtifact, PlanProject
-from app.rag import retrieval
-from app.services import agent_pipeline, agent_runs, chat_stream, plan_artifacts
+from app.rag import context, retrieval
+from app.services import agent_pipeline, agent_runs, agent_verify, chat_stream, plan_artifacts
 from app.services.chat_turns import prepare_turn
 from app.utils.sse import ClosingStreamingResponse
 from tests.chat_support import file_chat_sessions, history_items
@@ -30,6 +32,7 @@ from tests.test_chat_knowledge import (
 )
 from tests.test_chat_multi_base import SECOND_BASE_ID, linked_plan, select_plan
 from tests.test_chat_stream import broken_model, unused_receive
+from tests.test_plan_artifact_search import artifact_hit
 
 QUESTIONS = [{"question": "窑炉怎样升温？", "query": "分段升温"},
              {"question": "如何记录温度？", "query": "温度 记录"}]
@@ -322,23 +325,33 @@ def test_replay_endpoint_only_exposes_owner(rag_client, planned_session, brief_m
     assert [(response.status_code, response.json()["code"]) for response in (foreign, missing)] == [(404, 7001)] * 2
 
 
-# 做什么：确认编排查过库却零命中时仍说明没有资料，并把工单记为降级
-# 入参：已选计划、空检索结果、取材与生成替身
-# 返回：无；缺少空提示、给出引用或工单记成功时失败
-def test_zero_hits_keeps_empty_notice_and_degrades(rag_client, planned_session, brief_model, search_stub,
-                                                   recorded_generation):
+# 做什么：确认零命中仍生成回答，工单降级，起草不存档且核对跳过
+# 入参：已选计划、隔离库、空检索结果、取材与生成替身
+# 返回：无；空提示、引用、存档或工单工序状态不符时失败
+def test_zero_hits_keeps_empty_notice_and_degrades(
+    rag_client, planned_session, file_chat_sessions, brief_model, search_stub, recorded_generation,
+):
     search_stub.return_value = []
     events = submit_question(rag_client, planned_session)
     assert "references" not in [name for name, _ in events] and events[-1][0] == "completed"
     assert "本次在所选知识库中没有检索到相关资料。" in recorded_generation[1][0][-1]["content"]
     detail = replay(rag_client, events)
+    done_event = dict(events)["agent_done"]
     assert (detail["run"]["status"], detail["run"]["degrade_reason"]) == (AgentRunStatus.DEGRADED, EMPTY_EVIDENCE)
-    assert detail["run"]["evidence_count"] == dict(events)["agent_done"]["evidence_count"] == 0
+    assert detail["run"]["evidence_count"] == done_event["evidence_count"] == 0
     assert detail["steps"][1]["status"] == AgentStepStatus.SUCCEEDED
     assert detail["steps"][1]["summary"] == "取证完成：未命中资料"
-    assert dict(events)["agent_done"]["step_count"] == 4
-    assert detail["steps"][2]["artifact_id"] == dict(events)["agent_done"]["artifact_id"]
-    assert detail["steps"][2]["artifact_id"] is not None
+    assert (done_event["status"], done_event["degrade_reason"], done_event["step_count"]) == (
+        AgentRunStatus.DEGRADED, EMPTY_EVIDENCE, 4,
+    )
+    draft = detail["steps"][2]
+    content = dict(events)["delta"]["content"]
+    assert draft["artifact_id"] is None and done_event["artifact_id"] is None
+    assert draft["summary"] == DRAFT_UNARCHIVED_NO_EVIDENCE.format(characters=len(content))
+    assert artifact_count(file_chat_sessions) == 0
+    verification = detail["steps"][3]
+    assert (verification["role"], verification["status"]) == (AgentRole.VERIFY, AgentStepStatus.SKIPPED)
+    assert verification["summary"] == "核对跳过：本轮没有可核对资料"
 
 
 # 做什么：确认回答写了超出资料条数的编号时，工单按越界降级而不是记成功
@@ -463,16 +476,36 @@ def test_verification_checks_numbered_references(rag_client, planned_session, br
     assert dict(events)["agent_done"]["step_count"] == 4
 
 
-# 做什么：验证零命中时第四步仍登记为跳过
-# 入参：已选计划的会话、零命中与正常回答的替身
-# 返回：无；工序遗漏、跳过摘要不符或工单降级状态被覆写时失败
-def test_verification_is_skipped_without_references(
-    rag_client, planned_session, brief_model, search_stub, recorded_generation,
+# 做什么：确认本轮取证零命中时，成果回流引用不参与核对或触发存档
+# 入参：选好计划的会话、隔离库、空检索结果和历史成果候选替身
+# 返回：无；成果引用、回放、终态事件或存档状态不符时失败
+def test_no_evidence_skips_verification_despite_artifact_reference(
+    rag_client, planned_session, file_chat_sessions, brief_model, search_stub, monkeypatch,
 ):
     search_stub.return_value = []
+    prior_hit = artifact_hit(7, 0.9, "历史回答：按段记录温度。")
+    monkeypatch.setattr(context, "_fetch_artifact_hits", Mock(return_value=[prior_hit]))
+    monkeypatch.setattr(chat_stream, "stream_model", cited_model)
+    collect_verdicts = Mock(wraps=agent_verify.collect_verdicts)
+    monkeypatch.setattr(agent_verify, "collect_verdicts", collect_verdicts)
     events = submit_question(rag_client, planned_session)
-    verification = replay(rag_client, events)["steps"][3]
-    assert (verification["role"], verification["status"]) == (AgentRole.VERIFY, AgentStepStatus.SKIPPED)
-    assert verification["summary"] == "核对跳过：本轮没有可核对资料"
-    done = dict(events)["agent_done"]
-    assert (done["status"], done["degrade_reason"], done["step_count"]) == (AgentRunStatus.DEGRADED, EMPTY_EVIDENCE, 4)
+    frames = dict(events)
+    reference, = frames["references"]["items"]
+    assert (reference["index"], reference["source_kind"], reference["artifact_id"]) == (
+        1, ReferenceSource.ARTIFACT, prior_hit["artifact_id"],
+    )
+    content = frames["delta"]["content"]
+    assert "[1]" in content
+    detail = replay(rag_client, events)
+    run = detail["run"]
+    assert (run["status"], run["degrade_reason"], run["evidence_count"]) == (AgentRunStatus.DEGRADED, EMPTY_EVIDENCE, 0)
+    draft, verification = detail["steps"][2:4]
+    assert verification["status"] == AgentStepStatus.SKIPPED
+    assert verification["summary"] == VERIFY_SKIPPED_NO_EVIDENCE and verification["detail"] is None
+    collect_verdicts.assert_not_called()
+    assert draft["artifact_id"] is None and frames["agent_done"]["artifact_id"] is None
+    assert draft["summary"] == DRAFT_UNARCHIVED_NO_EVIDENCE.format(characters=len(content))
+    assert artifact_count(file_chat_sessions) == 0
+    assert frames["agent_done"]["step_count"] == 4 and events[-1][0] == "completed"
+    expected_tail = [(3, "ok"), (4, "running"), (4, "skipped")]
+    assert [(step["seq"], step["status"]) for _, step in events[-5:-2]] == expected_tail

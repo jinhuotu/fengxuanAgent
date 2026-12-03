@@ -8,7 +8,7 @@ from anyio import CancelScope
 
 from app.core.agent import (
     DRAFT_ARCHIVED, DRAFT_FAILED, DRAFT_INTERRUPTED, DRAFT_SEQUENCE, DRAFT_SUCCEEDED, DRAFT_UNARCHIVED,
-    AgentRole, AgentRunStatus, AgentStepStatus,
+    DRAFT_UNARCHIVED_NO_EVIDENCE, AgentRole, AgentRunStatus, AgentStepStatus,
 )
 from app.core.chat import MessageStatus
 from app.core.logging import get_logger
@@ -153,7 +153,7 @@ def existing_draft(sessions: SessionFactory, turn: PreparedTurn, outcome: Pipeli
     return AgentRunStatus.FAILED, None
 
 
-# 做什么：抢先写入起草终态，再给本次成功的回答存档
+# 做什么：抢先写入起草终态，只给有取证资料的成功计划回答存档
 # 入参：会话工厂、对话轮次、已提交结果、保存标记及工单
 # 返回：工单候选终态、可选的工序事件和成果编号
 def finish_draft(
@@ -163,6 +163,9 @@ def finish_draft(
     draft = outcome.draft
     if draft is None:
         return AgentRunStatus.INTERRUPTED if run_status == AgentRunStatus.INTERRUPTED else AgentRunStatus.FAILED, None, None
+    is_successful_plan_draft = status == AgentStepStatus.SUCCEEDED and turn.plan_project_id is not None
+    if is_successful_plan_draft and outcome.evidence_count == 0:
+        summary = DRAFT_UNARCHIVED_NO_EVIDENCE.format(characters=len(result.content))
     elapsed_ms = elapsed_since(draft.started_at)
     # 只有从运行中改为终态的调用方才创建成果，避免重复收尾产生两篇存档。
     if not finish_step(sessions, draft.step_id, status, summary, elapsed_ms=elapsed_ms,
@@ -170,7 +173,7 @@ def finish_draft(
         previous_status, previous_artifact_id = existing_draft(sessions, turn, outcome)
         return previous_status, None, previous_artifact_id
     artifact_id = None
-    if status == AgentStepStatus.SUCCEEDED and turn.plan_project_id is not None:
+    if is_successful_plan_draft and outcome.evidence_count > 0:
         archived_summary = DRAFT_ARCHIVED.format(characters=len(result.content))
         artifact_id = archive_draft(sessions, turn, outcome.run_id, draft.step_id, archived_summary, result.content,
                                     outcome.project_title)
